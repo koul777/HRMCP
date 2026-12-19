@@ -56,9 +56,10 @@ class HrReviewPacketContractTests(unittest.TestCase):
             reports_dir=Path("tmp_reports"),
         )
 
-        self.assertTrue(str(paths["main_json"]).endswith("tmp_reports\\aihr_hr_job_movement_learning_path_review_20260620.json"))
-        self.assertTrue(str(paths["cards_json"]).endswith("tmp_reports\\aihr_hr_learning_path_ocr_context_cards_20260620.json"))
-        self.assertTrue(str(paths["packet_html"]).endswith("tmp_reports\\aihr_hr_transferability_human_review_packet_20260620.html"))
+        reports_dir = Path("tmp_reports")
+        self.assertTrue(str(paths["main_json"]).endswith(str(reports_dir / "aihr_hr_job_movement_learning_path_review_20260620.json")))
+        self.assertTrue(str(paths["cards_json"]).endswith(str(reports_dir / "aihr_hr_learning_path_ocr_context_cards_20260620.json")))
+        self.assertTrue(str(paths["packet_html"]).endswith(str(reports_dir / "aihr_hr_transferability_human_review_packet_20260620.html")))
 
     def test_configure_artifact_paths_accepts_explicit_outputs(self) -> None:
         original = (
@@ -88,7 +89,7 @@ class HrReviewPacketContractTests(unittest.TestCase):
             self.assertTrue(str(build_hr_review_packet.MAIN_JSON).endswith("custom_main.json"))
             self.assertTrue(str(build_hr_review_packet.CARDS_JSON).endswith("custom_cards.json"))
             self.assertTrue(str(build_hr_review_packet.PACKET_HTML).endswith("custom_packet.html"))
-            self.assertTrue(str(build_hr_review_packet.PACKET_JSON).endswith("tmp_reports\\aihr_hr_transferability_human_review_packet_20260620.json"))
+            self.assertTrue(str(build_hr_review_packet.PACKET_JSON).endswith(str(Path("tmp_reports") / "aihr_hr_transferability_human_review_packet_20260620.json")))
         finally:
             (
                 build_hr_review_packet.DB_PATH,

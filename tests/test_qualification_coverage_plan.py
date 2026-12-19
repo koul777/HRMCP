@@ -109,7 +109,10 @@ class QualificationCoveragePlanTests(unittest.TestCase):
         self.assertEqual(report["target_state"]["additional_attempted_units_needed"], 1)
         self.assertEqual(report["target_state"]["estimated_batch_count"], 1)
         self.assertEqual(report["batches"][0]["limit_units"], 1)
-        self.assertIn("--ncs006-checkpoint-path reports\\checkpoint_ncs006.json", report["batches"][0]["command"])
+        self.assertIn(
+            f"--ncs006-checkpoint-path {Path('reports/checkpoint_ncs006.json')}",
+            report["batches"][0]["command"],
+        )
         self.assertFalse(report["batches"][0]["execution_authorized"])
         self.assertTrue(report["batches"][0]["do_not_execute_from_report"])
         self.assertTrue(report["batches"][0]["not_queue_item"])

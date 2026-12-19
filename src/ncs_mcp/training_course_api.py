@@ -11,7 +11,7 @@ from ncs_mcp.db import connect, initialize_database, now_utc
 from ncs_mcp.http_client import get_with_retries
 
 
-DEFAULT_TRAINING_COURSE_URL = "http://apis.data.go.kr/B490007/ncsTrainingCource/openapi18"
+DEFAULT_TRAINING_COURSE_URL = "https://apis.data.go.kr/B490007/ncsTrainingCource/openapi18"
 
 
 class TrainingCourseApiError(RuntimeError):

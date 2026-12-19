@@ -6006,7 +6006,7 @@ class ReleaseReadinessReportTests(unittest.TestCase):
         self.assertIn("--batch-size 100", qualification_item["command"])
         self.assertIn("--ncs006-checkpoint-path", qualification_item["command"])
         self.assertIn(
-            "reports\\checkpoint_ncs006_element_api_status_20260624_current.json",
+            str(Path("reports") / "checkpoint_ncs006_element_api_status_20260624_current.json"),
             qualification_item["command"],
         )
         self.assertNotIn(
@@ -6125,7 +6125,7 @@ class ReleaseReadinessReportTests(unittest.TestCase):
             if item["blocker"] == "qualification:collection_coverage"
         )
         self.assertIn(
-            "reports\\checkpoint_ncs006_element_api_status_20260629_current.json",
+            str(Path("reports") / "checkpoint_ncs006_element_api_status_20260629_current.json"),
             qualification_item["command"],
         )
         self.assertNotIn(
@@ -6941,10 +6941,10 @@ class ReleaseReadinessReportTests(unittest.TestCase):
         }["review_debt:human_reviewed_goal_links"]
         command = triage_item["command"]
 
-        self.assertIn('"reports\\with space\\aihr_quality_gates_with_transition_20260625_next.json"', command)
+        self.assertIn(f'"{quality_report_path}"', command)
         self.assertEqual(
             _command_option_value(command, "--quality-report"),
-            "reports\\with space\\aihr_quality_gates_with_transition_20260625_next.json",
+            str(quality_report_path),
         )
         self.assertIn(
             "reports/with space/aihr_quality_gates_with_transition_20260625_next.json",
@@ -7126,8 +7126,8 @@ class ReleaseReadinessReportTests(unittest.TestCase):
             seedpack_item["command"],
         )
         self.assertIn("--csv-out", seedpack_item["command"])
-        self.assertIn("reports\\aihr_review_priority_20260624.md", seedpack_item["command"])
-        self.assertNotIn("reports\\aihr_release_readiness_20260624.md", seedpack_item["command"])
+        self.assertIn(str(Path("reports") / "aihr_review_priority_20260624.md"), seedpack_item["command"])
+        self.assertNotIn(str(Path("reports") / "aihr_release_readiness_20260624.md"), seedpack_item["command"])
         self.assertEqual(
             seedpack_item["expected_artifacts"],
             [

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from collections import Counter
 from datetime import UTC, datetime
@@ -503,7 +504,8 @@ def _sanitize_public_artifact_paths(value: Any, *, path_context: bool = False) -
 def _resolve_report_artifact_reference(reference: str | None, anchor_path: Path) -> Path | None:
     if not reference:
         return None
-    artifact_path = Path(reference)
+    # Artifacts written on Windows keep backslash separators; read them on POSIX too.
+    artifact_path = Path(reference.replace("\\", "/") if os.sep == "/" else reference)
     if artifact_path.is_absolute():
         return artifact_path
     cwd_path = Path.cwd() / artifact_path

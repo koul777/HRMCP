@@ -13670,10 +13670,10 @@ ChatGPT 프롬프트 예시: 노무관리 담당자가 인사기획으로 전환
         self.assertEqual(report["target_state"]["estimated_batch_count"], 2)
         self.assertEqual(report["unsafe_batch_count"], 0)
         self.assertEqual(report["unsafe_batches"], [])
-        self.assertEqual(report["checkpoint_path"], "reports\\checkpoint.json")
+        self.assertEqual(report["checkpoint_path"], str(Path("reports") / "checkpoint.json"))
         self.assertTrue(report["batch_commands_have_ncs006_checkpoint_values"])
         self.assertTrue(report["batch_commands_checkpoint_values_match_plan"])
-        self.assertEqual(report["batch_commands_unique_checkpoint_paths"], ["reports\\checkpoint.json"])
+        self.assertEqual(report["batch_commands_unique_checkpoint_paths"], [str(Path("reports") / "checkpoint.json")])
         self.assertFalse(report["automatic_collection_allowed_now"])
         self.assertTrue(report["operator_timed_guarded_api_commands_only"])
         for batch in report["batches"]:
@@ -13685,7 +13685,7 @@ ChatGPT 프롬프트 예시: 노무관리 담당자가 인사기획으로 전환
             self.assertTrue(batch["not_queue_item"])
             self.assertTrue(batch["requires_operator_ticket"])
             self.assertTrue(batch["requires_operator_timing"])
-            self.assertIn("--ncs006-checkpoint-path reports\\checkpoint.json", batch["command"])
+            self.assertIn(f"--ncs006-checkpoint-path {Path('reports') / 'checkpoint.json'}", batch["command"])
 
     def test_prepare_ontology_review_queue_cli_writes_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -21,6 +21,7 @@ data/raw/*
 !data/raw/.gitkeep
 data/ocr/tessdata/*.traineddata
 data/processed/*
+data/derived/
 !data/processed/.gitkeep
 data/processed/*.db-*
 docs/reference/ncs_hrd_guide_codex_readable.md

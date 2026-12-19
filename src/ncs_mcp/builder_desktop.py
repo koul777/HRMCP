@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import os
 import queue
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -17,6 +19,9 @@ from .builder_progress import describe_progress, workflow_percent
 from .builder_discovery import discover_project
 from .builder_session import BuilderSession
 from .builder_release import snapshot_capacity_message
+
+
+UI_FONT = "맑은 고딕" if os.name == "nt" else "Apple SD Gothic Neo"
 
 
 class BuilderCancelled(BaseException):
@@ -72,10 +77,10 @@ class BuilderWindow:
         style = ttk.Style(root)
         style.theme_use("clam")
         style.configure("TFrame", background="#eef2f7")
-        style.configure("TLabel", background="#eef2f7", font=("맑은 고딕", 10))
-        style.configure("TButton", font=("맑은 고딕", 10), padding=(12, 9))
-        style.configure("TNotebook.Tab", padding=(18, 9), font=("맑은 고딕", 10))
-        style.configure("Title.TLabel", font=("맑은 고딕", 23, "bold"), foreground="#122646")
+        style.configure("TLabel", background="#eef2f7", font=(UI_FONT, 10))
+        style.configure("TButton", font=(UI_FONT, 10), padding=(12, 9))
+        style.configure("TNotebook.Tab", padding=(18, 9), font=(UI_FONT, 10))
+        style.configure("Title.TLabel", font=(UI_FONT, 23, "bold"), foreground="#122646")
         style.configure("Accent.TButton", background="#185adb", foreground="white")
         outer = ttk.Frame(root, padding=24)
         outer.pack(fill="both", expand=True)
@@ -98,7 +103,7 @@ class BuilderWindow:
         ttk.Label(source_tab, text="1단계만 실행합니다. 완료 후 ② API 갱신을 별도로 실행할 수 있습니다.").pack(anchor="w", pady=6)
         ttk.Checkbutton(source_tab, text="전체 원본 파일입니다. 빠진 능력단위는 새 버전에서 제외 대상으로 검토합니다.", variable=self.full_snapshot).pack(anchor="w", pady=3)
         ttk.Label(source_tab, text="자동 검토는 데이터·연결 품질 검사입니다. 사람의 정의 승인이나 의미 검토를 대신하지 않습니다.", wraplength=950).pack(anchor="w", pady=8)
-        self.preview_text = ScrolledText(source_tab, height=8, font=("맑은 고딕", 10), relief="flat", padx=10, pady=10)
+        self.preview_text = ScrolledText(source_tab, height=8, font=(UI_FONT, 10), relief="flat", padx=10, pady=10)
         self.preview_text.pack(fill="both", expand=True)
         ttk.Label(api_tab, text="전체 NCS 범위로 수집하고 응답 완결성·원문 보존·연결 상태를 검사합니다.").pack(anchor="w", pady=(0, 15))
         for title, variable, present in (("훈련과정 API", self.training, bool(settings.training_course_service_key)),
@@ -250,7 +255,7 @@ class BuilderWindow:
         ttk.Label(outer, textvariable=self.overall_label).pack(anchor="w", pady=(6, 3))
         self.overall_bar = ttk.Progressbar(outer, mode="determinate", maximum=100)
         self.overall_bar.pack(fill="x")
-        self.log = ScrolledText(outer, height=6, font=("맑은 고딕", 9), relief="flat", padx=8, pady=8)
+        self.log = ScrolledText(outer, height=6, font=(UI_FONT, 9), relief="flat", padx=8, pady=8)
         self.log.pack(fill="x", pady=(8, 0))
         self.reload_history()
         for attempt in self.session.data['attempts'][-20:]:
@@ -374,7 +379,7 @@ class BuilderWindow:
             return
         source, baseline = Path(self.source.get()), Path(self.baseline.get())
         def operation():
-            return self.engine.build_delta(source, baseline)
+            return with_accuracy_scorecard(self.engine, self.engine.build_delta(source, baseline), self.report_progress)
         self.start("업로드된 원본의 변경분과 영향을 검사합니다.", operation, phase=1)
 
     def refresh_api(self):
@@ -387,7 +392,7 @@ class BuilderWindow:
             return
         def operation():
             source = self.engine.candidate(version) if version else baseline
-            return self.engine.refresh_api(source, sources)
+            return with_accuracy_scorecard(self.engine, self.engine.refresh_api(source, sources), self.report_progress)
         self.start("API를 자동 점검·갱신합니다. 전체 수집에는 시간이 걸릴 수 있습니다.", operation, phase=2)
 
     def resume_selected(self):
@@ -398,8 +403,12 @@ class BuilderWindow:
         if not kind:
             messagebox.showinfo('이어하기', '이 버전에 재사용 가능한 중간 완료 기록이 없습니다. 버전 목록에서 중단 작업을 선택하세요.')
             return
+
+        def operation():
+            return with_accuracy_scorecard(self.engine, self.engine.resume(version), self.report_progress)
+
         self.start('저장된 완료 기록을 확인하고 남은 작업을 이어갑니다.',
-                   lambda: self.engine.resume(version), phase=1 if kind.startswith('excel') else 2)
+                   operation, phase=1 if kind.startswith('excel') else 2)
 
     def _require_version(self):
         if not self.selected_version:
@@ -656,7 +665,11 @@ class BuilderWindow:
 
     def open_folder(self, folder):
         if folder.is_dir():
-            os.startfile(str(folder))
+            if os.name == "nt":
+                os.startfile(str(folder))
+            else:
+                opener = "open" if sys.platform == "darwin" else "xdg-open"
+                subprocess.Popen([opener, str(folder)])
 
     def poll(self):
         try:
@@ -764,6 +777,92 @@ def main():
     root.mainloop()
 
 
+def with_accuracy_scorecard(engine, result: dict, progress=None) -> dict:
+    """Measure the new version DB read-only; a failed measurement never fails the build."""
+    version = result.get("version") if isinstance(result, dict) else None
+    if not version:
+        return result
+    try:
+        if progress:
+            progress("새 버전 정확도 측정(읽기 전용)")
+        db = engine.candidate(version)
+        script = PROJECT_ROOT / "scripts" / "ncs_accuracy_scorecard.py"
+        out_dir = PROJECT_ROOT / "reports" / "accuracy" / version
+        path = out_dir / "scorecard.json"
+        path.unlink(missing_ok=True)
+        env = os.environ.copy()
+        for key in ("NCS_SERVICE_KEY", "NCS_TRAINING_COURSE_SERVICE_KEY",
+                    "NCS_QUALIFICATION_SERVICE_KEY", "NCS_JOB_BASE_SERVICE_KEY"):
+            env.pop(key, None)
+        env["PYTHONPATH"] = str(PROJECT_ROOT / "src")
+        completed = subprocess.run(
+            [sys.executable, "-X", "utf8", str(script), "--db", str(db),
+             "--label", version, "--out-dir", str(out_dir)],
+            cwd=PROJECT_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=4200,
+            env=env, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        card = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        if completed.returncode and card.get("complete") is not False:
+            result["accuracy_scorecard"] = {
+                "complete": False, "exit_code": completed.returncode, "error": f"종료 코드 {completed.returncode}",
+            }
+            return result
+        if card.get("label", version) != version or not isinstance(card.get("metrics"), dict):
+            raise ValueError("Invalid scorecard")
+        result["accuracy_scorecard"] = {
+            "path": str(out_dir / "scorecard.md"), "exit_code": completed.returncode,
+            "complete": card.get("complete") is True, "metrics": card["metrics"],
+            "comparison": card.get("comparison", {}), "regressions": card.get("regressions", []),
+        }
+    except Exception as exc:
+        # The build has already finished. Keep measurement errors separate and omit exception text.
+        result["accuracy_scorecard"] = {"complete": False, "error": type(exc).__name__}
+    return result
+
+
+SCORECARD_LINES = (
+    ("search_exact_name_hit1", "능력단위명 검색 1위", "ratio"),
+    ("search_dev_hit3", "자연어 질의 3위 안", "ratio"),
+    ("search_long_hit3", "긴 문장 질의 3위 안", "ratio"),
+    ("search_long_mrr", "긴 문장 질의 MRR", "score"),
+    ("search_regression_hit3", "회귀셋 3위 안", "ratio"),
+    ("course_goal_direct_rate", "훈련목표 직접 근거 과정", "ratio"),
+    ("qualification_coverage", "자격 수집 커버리지", "ratio"),
+    ("transition_reviewed_rate", "전환 시나리오 검토율", "ratio"),
+)
+
+
+def format_scorecard(card: dict | None) -> list[str]:
+    if not card:
+        return []
+    if card.get("error"):
+        return [f"\n정확도 측정 실패({card['error']}). 빌드 결과는 그대로 유효합니다."]
+    metrics = card.get("metrics")
+    if not isinstance(metrics, dict) or not any(isinstance(v, (int, float)) for v in metrics.values()):
+        return ["\n정확도 측정 실패. 빌드 결과는 그대로 유효합니다."]
+    if card.get("complete") is False or card.get("exit_code"):
+        lines = ["\n정확도 측정: 일부만 측정됨"]
+    else:
+        lines = ["\n정확도 점수표(읽기 전용 측정, 사람 승인 아님)"]
+    comparison = card.get("comparison")
+    for key, label, unit in SCORECARD_LINES:
+        value = metrics.get(key)
+        row = comparison.get(key) if isinstance(comparison, dict) else None
+        delta = row.get("delta") if isinstance(row, dict) else None
+        if not isinstance(value, (int, float)):
+            lines.append(f"  {label}: -")
+            continue
+        text = f"{value:.3f}" if unit == "score" else f"{value:.1%}"
+        if isinstance(delta, (int, float)):
+            text += f" ({delta:+.3f})" if unit == "score" else f" ({delta * 100:+.1f}p)"
+        lines.append(f"  {label}: {text}")
+    if isinstance(card.get("regressions"), list) and card["regressions"]:
+        lines.append("  직전보다 떨어진 지표: " + ", ".join(map(str, card["regressions"])))
+    if card.get("path"):
+        lines.append(f"  상세: {card['path']}")
+    return lines
+
+
 def capacity_for_version(release: dict, version: str | None) -> dict | None:
     capacity = release.get('snapshot_capacity')
     return capacity if version and isinstance(capacity, dict) and capacity.get('version') == version else None
@@ -790,6 +889,7 @@ def format_result(result: dict) -> str:
         lines.extend(f"  {label}: {result['counts'].get(key, 0):,}건" for key, label in labels.items())
     if result.get("ontology_processing") == "incremental_nodes_global_dependent_relations":
         lines.append("\n변경된 원천을 갱신했습니다. 과업 간 유사도와 교육 연결 등 공통 관계는 전체 정합성을 위해 재계산했습니다.")
+    lines.extend(format_scorecard(result.get("accuracy_scorecard")))
     if "package" in result:
         lines.append("\n경량 DB · 온톨로지 패키지 검증 완료. Vercel MCP 업데이트를 실행할 수 있습니다.")
     elif "deployment" in result:

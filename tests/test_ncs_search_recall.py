@@ -231,6 +231,31 @@ class NcsSearchRecallTests(unittest.TestCase):
         self.assertEqual(result["results"][0]["id"], "U_NORMALIZED_EXACT")
         self.assertEqual(result["results"][0]["text"], "ＡＬＰＨＡ")
 
+    def test_exact_name_with_parentheses_ranks_first_on_both_storages(self) -> None:
+        # Regression 2026-12-20: the raw-storage ORDER BY compared raw names
+        # with the punctuation-normalized phrase, so an official name with
+        # parentheses lost to a shorter sibling matching the same tokens.
+        exact = "혼합현실(MR)기반 협업시스템 소프트웨어(Software) 설계"
+        with self._open_db() as conn:
+            conn.executemany(
+                "INSERT INTO competency_units VALUES (?, ?, ?, '4', 1)",
+                (
+                    ("U_MR_DESIGN", exact, "협업시스템 소프트웨어를 설계한다"),
+                    ("U_MR_INTEGRATE", "혼합현실(MR)기반 협업시스템 시스템 통합",
+                     "협업시스템 소프트웨어(Software) 설계 결과를 통합한다"),
+                ),
+            )
+            conn.commit()
+        for normalized in (False, True):
+            with self.subTest(normalized=normalized):
+                if normalized:
+                    with self._open_db() as conn:
+                        self._add_normalized_columns(conn)
+                        conn.commit()
+                for query in (exact, "혼합현실 MR 기반 협업시스템 소프트웨어 Software 설계"):
+                    result = server.search_ncs(query, scope="unit", limit=5)
+                    self.assertEqual(result["results"][0]["id"], "U_MR_DESIGN", query)
+
     def test_full_official_phrase_keeps_discriminating_tail_with_bounded_fallback(self) -> None:
         names = ("현장 장비 부품 진단", "현장 장비 부품 진단 결과 분석",
                  "현장 장비 부품 진단 결과 기록")

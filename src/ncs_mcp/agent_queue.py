@@ -197,8 +197,15 @@ def _string_list(value: Any) -> list[str]:
     return [str(item) for item in value if str(item).strip()]
 
 
+def _native_path_text(path_text: str) -> str:
+    # Queue items written on Windows keep backslash separators; read them on POSIX too.
+    if os.sep == "/" and "\\" in path_text:
+        return path_text.replace("\\", "/")
+    return path_text
+
+
 def _workspace_path(path_text: str, workspace: Path) -> Path:
-    path = Path(path_text)
+    path = Path(_native_path_text(path_text))
     if path.is_absolute():
         return path
     return workspace / path
@@ -214,6 +221,7 @@ def _contract_path_identity(path_text: str | Path | None, workspace: Path) -> st
 
 
 def _resolve_workspace_file_path(path: Path, workspace: Path) -> Path:
+    path = Path(_native_path_text(str(path)))
     return path if path.is_absolute() else workspace / path
 
 
@@ -265,10 +273,29 @@ _COMMAND_LOCAL_DB_RE = re.compile(
 )
 
 
+_COMMAND_POSIX_ABSOLUTE_PATH_RE = re.compile(r"(?<![^\s\"'=])(?P<path>/[^\s\"'<>|;]+)")
+
+
+def _public_posix_absolute_path(match: re.Match[str], workspace: Path) -> str:
+    # The Windows pattern misses POSIX absolute paths. Hide them like Windows ones, but keep
+    # tokens such as URL routes whose first segment is not a directory on this machine.
+    text = match.group("path").replace("\\", "/")
+    first_segment = text.lstrip("/").split("/", 1)[0]
+    if not first_segment or not Path("/", first_segment).is_dir():
+        return match.group("path")
+    return _display_path(text, workspace) or ""
+
+
 def _public_command_text(command: Any, workspace: Path) -> str:
     text = str(command or "")
     if not text:
         return ""
+
+    if os.sep == "/":
+        text = _COMMAND_POSIX_ABSOLUTE_PATH_RE.sub(
+            lambda match: _public_posix_absolute_path(match, workspace),
+            text,
+        )
 
     def replace_absolute(match: re.Match[str]) -> str:
         return _display_path(match.group("path"), workspace) or ""
@@ -1930,7 +1957,7 @@ def _split_agent_queue_command(command: str) -> list[str]:
     dashboard_url_violation = _dashboard_base_url_violation(args)
     if dashboard_url_violation:
         raise ValueError(dashboard_url_violation)
-    return args
+    return [_native_path_text(arg) for arg in args]
 
 
 def _validate_auto_run_item(item: dict[str, Any]) -> tuple[bool, list[str], list[str]]:

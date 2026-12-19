@@ -356,6 +356,26 @@ python scripts\ncs_harness.py smoke
 python -m unittest discover -s tests -v
 ```
 
+맥스튜디오 사본(`~/work/projects/HRMCP`, 2026-12-19부터)에서는 저장소 루트에서 아래처럼
+실행한다. 리포트와 큐에 적힌 `python scripts\ncs_harness.py`, `reports\...` 명령은 구분자를
+`/`로 바꿔 쓴다. 큐 실행기와 리포트 참조 해석은 맥에서 역슬래시 경로를 자동으로 바꿔 읽는다.
+
+```bash
+export PYTHONPATH="$PWD/src"
+.venv/bin/python scripts/ncs_harness.py inspect
+.venv/bin/python -m unittest discover -s tests
+```
+
+맥의 `.venv`는 `uv sync --python 3.13 --extra dev --extra ingest --extra gold`로 만들었다.
+`uv sync`는 pip를 지우므로 다시 실행한 뒤에는 `.venv/bin/python -m ensurepip`로 pip를 되살린다.
+패키지 설치 smoke 테스트가 pip를 쓴다.
+
+맥에서는 2026-12-20부터 `local.hrmcp.ncs-auto-update` 예약 작업이 매일 05:30에
+`scripts/ncs_auto_update.py run`을 실행한다. NCS 정보망 DB 게시물과 훈련과정·직업기초능력 API가
+바뀌었으면 Builder 엔진으로 새 버전을 만들고 `scripts/ncs_accuracy_scorecard.py`로 정확도를 잰다.
+배포, `data/processed/ncs.db` 쓰기, 자격 API 수집, 검토 상태 쓰기는 하지 않는다.
+절차와 지표 뜻은 `docs/NCS_DATA_BUILDER.md`의 "자동 갱신"과 "정확도 점수표"에 있다.
+
 이 저장소는 `data/processed/ncs.db` 같은 대용량 LFS 파일을 포함한다.
 작업 중 일반 `git status`가 LFS clean/filter 임시 파일을 수십 GB 이상
 만들 수 있으므로, 상태 확인은 아래처럼 대용량 LFS 경로를 제외해서 실행한다.

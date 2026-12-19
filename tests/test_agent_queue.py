@@ -11,6 +11,8 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
+# Queue commands are written with Windows separators; the runner reads them natively per OS.
+HARNESS_ARG = str(Path("scripts") / "ncs_harness.py")
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
@@ -887,7 +889,7 @@ class AgentQueueTests(unittest.TestCase):
         self.assertEqual(report["source_queue_sha256"], expected_queue_hash)
         self.assertRegex(report["queue_status_snapshot_sha256"], r"^sha256:[0-9a-f]{64}$")
         self.assertEqual(report["runs"][0]["status"], "dry_run")
-        self.assertEqual(report["runs"][0]["args"][:3], ["python", "scripts\\ncs_harness.py", "review-priority"])
+        self.assertEqual(report["runs"][0]["args"][:3], ["python", HARNESS_ARG, "review-priority"])
         self.assertEqual(report["runs"][0]["acceptance_check_results"][0]["check"], "dry_run_only")
         self.assertEqual(report["runs"][0]["declared_acceptance_checks"], ["Record commands run."])
 
@@ -975,7 +977,7 @@ class AgentQueueTests(unittest.TestCase):
         self.assertTrue(status["ok"])
         self.assertEqual(status["summary"]["blocked_count"], 0)
         self.assertEqual(status["execution_order"][0]["id"], "aihr-demo")
-        self.assertEqual(report["runs"][0]["args"][:3], ["python", "scripts\\ncs_harness.py", "run-aihr-plan-demo"])
+        self.assertEqual(report["runs"][0]["args"][:3], ["python", HARNESS_ARG, "run-aihr-plan-demo"])
 
     def test_ontology_definition_seedpack_is_allowed_as_report_regeneration(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1020,7 +1022,7 @@ class AgentQueueTests(unittest.TestCase):
         self.assertEqual(status["execution_order"][0]["id"], "ontology-definition-seedpack")
         self.assertEqual(
             report["runs"][0]["args"][:3],
-            ["python", "scripts\\ncs_harness.py", "export-ontology-definition-seedpack"],
+            ["python", HARNESS_ARG, "export-ontology-definition-seedpack"],
         )
 
     def test_human_review_provenance_reconfirmation_proofset_is_allowed_as_report_regeneration(self) -> None:
@@ -1074,7 +1076,7 @@ class AgentQueueTests(unittest.TestCase):
         self.assertEqual(status["execution_order"][0]["id"], "human-review-provenance-reconfirmation")
         self.assertEqual(
             report["runs"][0]["args"][:3],
-            ["python", "scripts\\ncs_harness.py", "export-human-review-provenance-reconfirmation-proofset"],
+            ["python", HARNESS_ARG, "export-human-review-provenance-reconfirmation-proofset"],
         )
 
     def test_human_review_provenance_reconfirmation_packet_only_is_not_auto_runnable(self) -> None:
@@ -1159,7 +1161,7 @@ class AgentQueueTests(unittest.TestCase):
         self.assertEqual(status["execution_order"][0]["id"], "review-artifact-readability-audit")
         self.assertEqual(
             report["runs"][0]["args"][:3],
-            ["python", "scripts\\ncs_harness.py", "audit-review-artifact-readability"],
+            ["python", HARNESS_ARG, "audit-review-artifact-readability"],
         )
 
     def test_release_report_regeneration_commands_are_allowed(self) -> None:

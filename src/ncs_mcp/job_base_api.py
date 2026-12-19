@@ -21,7 +21,7 @@ from ncs_mcp.db import (
 from ncs_mcp.http_client import get_with_retries
 
 
-DEFAULT_JOB_BASE_API_URL = "http://apis.data.go.kr/B490007/ncsJobBase/openapi19"
+DEFAULT_JOB_BASE_API_URL = "https://apis.data.go.kr/B490007/ncsJobBase/openapi19"
 
 
 class JobBaseApiError(RuntimeError):

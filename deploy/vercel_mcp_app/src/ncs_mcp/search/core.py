@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import bisect
+import functools
 import hashlib
 import math
 import os
@@ -19,6 +20,7 @@ from ncs_mcp.query_router import (
 )
 from ncs_mcp.classification_identity import unit_classification_join
 
+from . import practitioner_phrases
 from .prefix_index import (
     PREFIX_FTS_REQUIRED_MANIFEST,
     PREFIX_FTS_TABLES,
@@ -1190,13 +1192,23 @@ def _ncs_search_word_character(character: str) -> bool:
     return character == "_" or category[0] in {"L", "N", "M"}
 
 
+@functools.lru_cache(maxsize=16384)
+def _cached_ncs_search_normalize(value: Any) -> str:
+    """Pure normalization for SQL ORDER BY: the same unit name, definition
+    and classification label are normalized once per process, not once per
+    CASE branch and row."""
+    return normalize_search_text(value)
+
+
 def _register_ncs_search_udfs(conn: Any) -> None:
     """Install search UDFs on a connection before executing tier SQL."""
     conn.create_function("ncs_search_match", 2, _ncs_search_boundary_match)
     conn.create_function(
         "ncs_search_match_normalized", 2, _ncs_search_boundary_match_normalized
     )
-    conn.create_function("ncs_search_normalize", 1, normalize_search_text)
+    conn.create_function(
+        "ncs_search_normalize", 1, _cached_ncs_search_normalize, deterministic=True
+    )
 
 
 def _has_normalized_search_columns(conn: Any) -> bool:
@@ -3632,6 +3644,9 @@ def search_ncs(
     unit_task_ksa_scores: dict[str, float] = {}
     unit_task_ksa_joint_scores: dict[str, float] = {}
     unit_task_ksa_joint_matches: dict[str, set[str]] = {}
+    phrase_matches: dict[str, practitioner_phrases.PhraseMatch] = {}
+    phrase_added_candidates = 0
+    unit_rerank_limit = _NCS_SEARCH_UNIT_RERANK_WINDOW
     search_context: dict[str, Any]
     with _required_runtime_helper("open_db", _OPEN_DB_FACTORY)() as conn:
         _register_ncs_search_udfs(conn)
@@ -3761,27 +3776,24 @@ def search_ncs(
                 normalized_classification_filter,
                 normalized=normalized_search,
             )
-            unit_order_name = _ncs_search_column(
-                "cu.unit_name_raw", normalized_search
-            )
-            unit_order_definition = _ncs_search_column(
-                "cu.api_definition", normalized_search
-            )
+            # Order-by comparisons use the same normalization on both storage
+            # paths. The full DB keeps raw names such as "혼합현실(MR)기반 ...",
+            # so comparing them with the normalized phrase missed exact names
+            # that contain punctuation; the UDF is registered on this connection.
+            def unit_order_column(column: str) -> str:
+                if normalized_search:
+                    return _ncs_search_column(column, normalized_search)
+                return f"ncs_search_normalize({column})"
+
+            unit_order_name = unit_order_column("cu.unit_name_raw")
+            unit_order_definition = unit_order_column("cu.api_definition")
             unit_order_classification = tuple(
-                _ncs_search_column(f"c.{field}", normalized_search)
+                unit_order_column(f"c.{field}")
                 for field in ("major_name", "middle_name", "small_name", "sub_name")
             )
-            order_phrase = (
-                normalize_search_text(phrase) if normalized_search else phrase
-            )
-            order_joined_compound = (
-                normalize_search_text(joined_compound)
-                if normalized_search
-                else joined_compound
-            )
-            rows = _active_tier_executor()(
-                conn,
-                """
+            order_phrase = normalize_search_text(phrase)
+            order_joined_compound = normalize_search_text(joined_compound)
+            unit_select_sql = """
                 WITH alias_search AS (
                     SELECT unit_code,
                            GROUP_CONCAT(
@@ -3806,7 +3818,10 @@ def search_ncs(
                        :match_tier AS match_tier
                 FROM competency_units cu
                 {classification_join}
-                LEFT JOIN alias_search aliases ON aliases.unit_code = cu.unit_code
+                LEFT JOIN alias_search aliases ON aliases.unit_code = cu.unit_code"""
+            rows = _active_tier_executor()(
+                conn,
+                unit_select_sql + f"""
                 WHERE {{where_clause}}{{fallback_filter_clause}}
                 ORDER BY match_tier,
                     {{fallback_order_clause}}
@@ -3853,6 +3868,53 @@ def search_ncs(
                     "rerank_candidate_limit": unit_candidate_limit,
                 },
             )
+            selected_unit_tier = min((int(row["match_tier"]) for row in rows), default=None)
+            if (
+                selected_unit_tier == 3
+                and len(phrase.split()) > _NCS_SEARCH_FALLBACK_TOKEN_BOUND
+                and practitioner_phrases.has_phrase_table(conn)
+            ):
+                scope_clause, scope_params = _ncs_classification_filter_sql(
+                    normalized_classification_filter, normalized=normalized_search,
+                )
+                # Use the same IDF and generic-word fallback as task/KSA
+                # scoring, including words absent from the official fields.
+                phrase_term_weights = {
+                    term: token_weights.get(
+                        term,
+                        _NCS_SEARCH_GENERIC_TOKEN_FACTOR
+                        if term.casefold() in _NCS_SEARCH_GENERIC_TOKENS else 1.0,
+                    )
+                    for term in (*unit_terms, *unit_evidence_words)
+                }
+                phrase_matches = practitioner_phrases.score_phrases(
+                    conn,
+                    phrase_term_weights,
+                    classification_join=classification_join,
+                    scope_clause=scope_clause,
+                    scope_params=scope_params,
+                    escape_like=_escape_ncs_search_like,
+                    boundary_match=_ncs_search_boundary_match_normalized,
+                )
+                extra_codes = practitioner_phrases.additional_unit_codes(
+                    phrase_matches, (row["unit_code"] for row in rows),
+                )
+                if extra_codes:
+                    bindings = {f"extra_unit_{i}": code for i, code in enumerate(extra_codes)}
+                    placeholders = ", ".join(f":{key}" for key in bindings)
+                    extra_rows = conn.execute(
+                        unit_select_sql + f"""
+                        WHERE cu.unit_code IN ({placeholders}) AND {scope_clause or '1 = 1'}
+                        """,
+                        {"match_tier": 3, **scope_params, **bindings},
+                    )
+                    by_code = {row["unit_code"]: row for row in extra_rows}
+                    additions = [by_code[code] for code in extra_codes if code in by_code]
+                    # Keep the entire lexical rerank window, then score every
+                    # admission alongside it, ahead of the unscored page tail.
+                    rows[unit_rerank_limit:unit_rerank_limit] = additions
+                    phrase_added_candidates = len(additions)
+                    unit_rerank_limit += phrase_added_candidates
             for row in rows:
                 raw_candidates["unit"].append(
                     {
@@ -3879,14 +3941,13 @@ def search_ncs(
                         },
                     }
                 )
-            selected_unit_tier = min(
-                (item["_match_tier"] for item in raw_candidates["unit"]),
-                default=None,
-            )
             if selected_unit_tier == 3:
+                rerank_codes = [
+                    item["id"] for item in raw_candidates["unit"] if item["_match_tier"] == 3
+                ][:unit_rerank_limit]
                 unit_task_ksa_scores = _ncs_search_unit_task_ksa_scores(
                     conn,
-                    [item["id"] for item in raw_candidates["unit"] if item["_match_tier"] == 3][:_NCS_SEARCH_UNIT_RERANK_WINDOW],
+                    rerank_codes,
                     [*unit_terms, *unit_evidence_words],
                     token_weights,
                     normalized=normalized_search,
@@ -3894,6 +3955,10 @@ def search_ncs(
                     joint_scores=unit_task_ksa_joint_scores,
                     joint_matches=unit_task_ksa_joint_matches,
                 )
+                # Generated hints contribute only to the additive score. Joint
+                # task evidence and public source match fields remain unchanged.
+                for code in unit_task_ksa_scores.keys() & phrase_matches.keys():
+                    unit_task_ksa_scores[code] += phrase_matches[code].score
 
         if "element" in requested_types:
             columns = ("ce.element_name_raw",)
@@ -4122,7 +4187,7 @@ def search_ncs(
             item for item in candidates_by_type["unit"] if item["_match_tier"] == 3
         ]
         candidates_by_type["unit"] = _rerank_ncs_unit_task_ksa_candidates(
-            unit_or_candidates[:_NCS_SEARCH_UNIT_RERANK_WINDOW],
+            unit_or_candidates[:unit_rerank_limit],
             unit_task_ksa_scores,
             unit_terms,
             unit_base_expansions,
@@ -4131,7 +4196,7 @@ def search_ncs(
             normalized=normalized_search,
             joint_scores=unit_task_ksa_joint_scores,
             joint_matches=unit_task_ksa_joint_matches,
-        ) + unit_or_candidates[_NCS_SEARCH_UNIT_RERANK_WINDOW:] + [
+        ) + unit_or_candidates[unit_rerank_limit:] + [
             item for item in candidates_by_type["unit"] if item["_match_tier"] == 4
         ]
     if search_context.get("status") == "not_provided":
@@ -4191,9 +4256,12 @@ def search_ncs(
         selected_candidates = candidates_by_type[item_type]
         fetched = raw_candidates[item_type]
         selected_tier = selected_tier_by_type[item_type]
+        # Phrase admissions are appended after the lexical fetch; the sentinel
+        # compares only what the lexical query returned against its limit.
+        lexical_fetched = len(fetched) - (phrase_added_candidates if item_type == "unit" else 0)
         may_have_more_selected = bool(
             selected_tier is not None
-            and len(fetched) == (
+            and lexical_fetched == (
                 unit_candidate_limit if item_type == "unit" and selected_tier == 3
                 else candidate_limit
             )
@@ -4226,6 +4294,8 @@ def search_ncs(
             intent_expansions=intent_expansions,
             normalized=normalized_search,
         )
+        if item["type"] == "unit" and item["id"] in phrase_matches:
+            item["practitioner_phrase_terms"] = phrase_matches[item["id"]].terms
     next_offset = page_end if page and any(has_more_by_type.values()) else None
     result = {
         "query": query,
@@ -4259,6 +4329,16 @@ def search_ncs(
         ),
         "results": page,
     }
+    if phrase_matches:
+        result["practitioner_phrases"] = {
+            "schema": "ncs_search_practitioner_phrases_v1",
+            "applied": True,
+            "matched_units": len(phrase_matches),
+            "added_candidates": phrase_added_candidates,
+            "weight": practitioner_phrases.PHRASE_WEIGHT,
+            "review_status": "auto_generated",
+            "note": "기계 생성 실무 표현으로 찾은 후보 힌트이며 NCS 공식 문구나 근거가 아님",
+        }
     result["markdown_summary"] = _ncs_search_markdown(
         query,
         page,

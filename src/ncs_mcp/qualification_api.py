@@ -13,7 +13,7 @@ from ncs_mcp.config import load_settings
 from ncs_mcp.db import clamp_limit, connect, initialize_database, now_utc, rows_to_dicts
 
 
-DEFAULT_QUALIFICATION_API_URL = "http://apis.data.go.kr/B490007/ncsClCdJm/getNcsClCdJmList"
+DEFAULT_QUALIFICATION_API_URL = "https://apis.data.go.kr/B490007/ncsClCdJm/getNcsClCdJmList"
 
 
 class QualificationApiError(RuntimeError):

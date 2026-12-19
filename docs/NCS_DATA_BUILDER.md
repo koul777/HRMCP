@@ -111,6 +111,58 @@ API 재개는 동일 원본·수집 설정·작업 DB 식별자·원문 및 검�
 - 사람 검토된 관계가 변경 영향 범위에 있으면 자동 처리를 중단한다. 기존 검토를 새로운 원천에 자동 전이하거나 새 승인 상태를 쓰지 않는다.
 - 이전 개념 노드는 참조·검토 기록 보존을 위해 남을 수 있다. 이름이 남아 있다는 사실을 현재 직무에 연결된 근거로 해석하지 않는다.
 
+## 자동 갱신(맥 스튜디오, 2026-12-20부터)
+
+`scripts/ncs_auto_update.py`는 Builder 화면을 누르지 않아도 원천 변경을 확인하고, 바뀐 것이 있으면
+Builder와 같은 엔진(`DataBuilder`)으로 새 버전을 만든다. 맥에서는 `local.hrmcp.ncs-auto-update`
+예약 작업이 매일 05:30에 `run`을 실행한다(설치: `ops/macos/install_ncs_auto_update.sh`).
+
+| 확인 대상 | 방법 | 바뀌었을 때 |
+|---|---|---|
+| NCS 정보망 DB Excel | ncs.go.kr 일반자료실 목록에서 "NCS 정보망 DB" 최신 게시물 번호를 비교하고, 새 글이면 첨부를 받아 기존 원본과 해시를 비교 | `data/raw/ncs_info_network_db_YYYY_MM.xlsx`로 저장, ① 변경분 반영, 이어서 ② API 갱신 |
+| 훈련과정 API | 전체 대분류 응답 내용 지문(약 40회 호출) | ② API 갱신 |
+| 직업기초능력 API | 대분류별 건수와 첫 페이지 내용 지문(24회 호출) | ② API 갱신 |
+
+- 새 버전은 `.state/ncs-data-builder/versions/`에만 생긴다. `data/processed/ncs.db`를 덮어쓰지 않고,
+  배포하지 않으며, 자격·NCS006 API는 수집하지 않고, 검토 상태를 쓰지 않는다.
+- 기준 DB는 자동 갱신이 마지막으로 만든 버전이고, 없으면 `data/processed/ncs.db`다. `--base-db`로 바꿀 수 있다.
+  운영 배포 버전과 다를 수 있으니 배포 전에 Builder 이력에서 부모 버전을 확인한다.
+- 마지막 버전의 DB가 없거나 해시가 맞지 않으면, 또는 `data/processed/ncs.db`가 그 사이 바뀌었으면(예: 자격 API 수집)
+  `data/processed/ncs.db`로 다시 기준을 잡는다(rebase). 이때 이전 체인에 반영했던 Excel이 없거나 해시가 다르면
+  버전을 만들지 않고 오류로 끝낸다(`chain_blocked`). 새 원본에 옛 Excel 변경분을 빼먹은 버전이 생기지 않게 하려는 것이다.
+  그 Excel을 원래 자리에 되돌리거나 게시판에 새 DB 글이 올라오면 다음 실행에서 풀린다.
+- 실행 잠금은 `.state/ncs-auto-update/run.lock`의 OS 파일 잠금(맥 `flock`, Windows `msvcrt.locking`)이다.
+  실행이 끝나거나 죽으면 OS가 풀어 주므로, 남은 잠금 파일을 지울 필요가 없다.
+- API 갱신 지문은 대분류 집합, 보고 건수, 실제 적재 행 수(`rows_upserted` 또는 `rows_processed`)가 모두
+  탐지 결과와 맞을 때만 저장한다. 하나라도 다르거나 없으면 다음 실행이 다시 받는다.
+- 확인 기록은 `.state/ncs-auto-update/state.json`, 실행 기록은 `.state/ncs-auto-update/logs/`와 `last_run.json`에 남는다.
+- ncs.go.kr은 OpenSSL 3 기본 보안 수준에서 거절되는 암호군만 제공해서, 이 사이트 요청에만 `SECLEVEL=1`을 쓴다. 인증서 검증은 그대로 한다.
+
+```bash
+.venv/bin/python scripts/ncs_auto_update.py check          # 읽기 전용 확인(파일을 만들지 않음)
+.venv/bin/python scripts/ncs_auto_update.py run            # 바뀐 것만 반영
+.venv/bin/python scripts/ncs_auto_update.py run --force-api  # API를 강제로 다시 받기
+open run_ncs_auto_update.command                           # 맥 화면의 터미널 창에서 실행
+```
+
+## 정확도 점수표
+
+① 또는 ②로 새 버전이 생기면 Builder 창과 자동 갱신 모두 `scripts/ncs_accuracy_scorecard.py`로 그 버전 DB를
+읽기 전용으로 측정한다. 결과는 `reports/accuracy/<버전>/scorecard.md`에 남고, 한 줄씩
+`reports/accuracy/history.jsonl`에 쌓여 직전 값, 지금까지 최고값과 비교된다.
+
+- 검색: 능력단위명·코드 조회, 자연어 회귀셋(40), 개발셋(90), 긴 문장 질의(50)의 1위·3위 안 적중률과 MRR.
+- 추천: 교육체계 산출 계약 충족, 사람이 검토한 전환 시나리오의 기대 과정 재현율(표본 작음).
+- 근거 데이터: 훈련과정 능력단위 연결률, 훈련목표 직접 근거 과정 비율, 자격 수집 커버리지, KSA 개념 실질 정의율,
+  전환 시나리오 사람 검토율.
+- 숨겨 둔 검증셋(`ncs_search_eval_nl_holdout_v2.json`)은 읽지 않는다. 릴리스 판단 때만 따로 잰다.
+  개발·회귀셋은 개선에 쓰는 셋이라 오른 수치가 일반화 성능을 뜻하지 않는다.
+- 측정 실패는 빌드를 실패시키지 않는다. 점수표는 사람 승인이나 릴리스 준비 완료 근거가 아니다.
+
+```bash
+.venv/bin/python scripts/ncs_accuracy_scorecard.py --db data/processed/ncs.db --label manual_YYYYMMDD
+```
+
 ## API 검토 범위
 
 자동 점검은 형식·페이지 완결성·원천 보존·연결 무결성 검사다. LLM의 의미 검토나 사람의 정의 승인과 다르다.

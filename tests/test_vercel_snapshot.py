@@ -562,6 +562,7 @@ class VercelSnapshotTests(unittest.TestCase):
             self.assertFalse(list(destination.parent.glob("*.lock")))
             self.assertFalse(list(destination.parent.glob(".*.tmp")))
 
+    @unittest.skipUnless(os.name == "nt", "the code retries PermissionError only on Windows")
     def test_windows_permission_error_during_lock_contention_is_retried(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

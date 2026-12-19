@@ -1,4 +1,5 @@
 import json
+import subprocess
 import tempfile
 import tkinter as tk
 import unittest
@@ -7,6 +8,7 @@ import threading
 from pathlib import Path
 from unittest.mock import patch, Mock
 
+from ncs_mcp import builder_desktop
 from ncs_mcp.builder_desktop import BuilderWindow, BuilderCancelled, capacity_for_version, format_result
 from ncs_mcp.builder_release import snapshot_capacity_message
 from ncs_mcp.builder_session import BuilderSession
@@ -30,6 +32,19 @@ class BuilderDesktopTests(unittest.TestCase):
             self.assertIn('경고', text)
             self.assertIn('다른 검증을 통과하면 배포', text)
         self.assertNotIn('경량 DB 용량', format_result({'version': 'a1', 'sources': ['training-courses']}))
+
+    def test_scorecard_lines_show_values_deltas_and_failures(self):
+        card = {'path': 'reports/accuracy/a1/scorecard.md', 'regressions': ['search_long_hit3'],
+                'metrics': {'search_long_hit3': 0.56, 'search_long_mrr': 0.514, 'qualification_coverage': 0.7069},
+                'comparison': {'search_long_hit3': {'delta': -0.02}, 'search_long_mrr': {'delta': 0.014},
+                               'qualification_coverage': {'delta': None}}}
+        text = format_result({'version': 'a1', 'sources': ['training-courses'], 'accuracy_scorecard': card})
+        self.assertIn('긴 문장 질의 3위 안: 56.0% (-2.0p)', text)
+        self.assertIn('긴 문장 질의 MRR: 0.514 (+0.014)', text)
+        self.assertIn('자격 수집 커버리지: 70.7%', text)
+        self.assertIn('직전보다 떨어진 지표: search_long_hit3', text)
+        self.assertIn('정확도 측정 실패(OSError)', format_result({'version': 'a1', 'accuracy_scorecard': {'error': 'OSError'}}))
+        self.assertNotIn('정확도 점수표', format_result({'version': 'a1'}))
 
     def test_capacity_ui_rejects_other_version_and_missing_measurement(self):
         release = {'snapshot_capacity': self.capacity(version='other')}
@@ -188,3 +203,103 @@ class BuilderDesktopTests(unittest.TestCase):
                 self.assertFalse(window.busy)
             finally:
                 root.destroy()
+
+
+class BuilderScorecardTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.path = self.root / "reports" / "accuracy" / "a1" / "scorecard.json"
+        self.path.parent.mkdir(parents=True)
+        self.engine = Mock()
+        self.engine.candidate.return_value = self.root / "ncs.db"
+        self.result = {"version": "a1", "status": "ready"}
+        self.enterContext(patch.object(builder_desktop, "PROJECT_ROOT", self.root))
+        self.run = self.enterContext(patch.object(builder_desktop.subprocess, "run"))
+
+    def test_scorecard_removes_stale_result_before_start_and_allows_worker_time(self):
+        self.path.write_text('{"complete":true,"metrics":{"search_dev_hit3":1}}', encoding="utf-8")
+        self.run.return_value.returncode = 0
+        result = builder_desktop.with_accuracy_scorecard(self.engine, self.result)
+        self.assertIs(result, self.result)
+        self.assertEqual(result["status"], "ready")
+        self.assertFalse(self.path.exists())
+        self.assertGreater(self.run.call_args.kwargs["timeout"], 3600)
+        self.assertIn("정확도 측정 실패", format_result(result))
+        self.assertNotIn("100.0%", format_result(result))
+
+    def test_scorecard_handles_exit_status_and_completeness_independently(self):
+        for exit_code, complete, expected in (
+            (0, True, "정확도 점수표"),
+            (0, False, "정확도 측정: 일부만 측정됨"),
+            (1, False, "정확도 측정: 일부만 측정됨"),
+            (2, True, "정확도 측정 실패"),
+        ):
+            with self.subTest(exit_code=exit_code, complete=complete):
+                def produce(command, **kwargs):
+                    card = {"label": "a1", "complete": complete, "comparison": {}, "regressions": [],
+                            "metrics": {"qualification_coverage": 0.75,
+                                        "search_long_mrr": 0.514 if complete else None}}
+                    self.path.write_text(json.dumps(card), encoding="utf-8")
+                    return subprocess.CompletedProcess(command, exit_code)
+
+                self.run.side_effect = produce
+                result = builder_desktop.with_accuracy_scorecard(self.engine, self.result)
+                summary = result["accuracy_scorecard"]
+                self.assertEqual(summary["exit_code"], exit_code)
+                self.assertIs(summary["complete"], complete and exit_code == 0)
+                text = format_result(result)
+                self.assertIn(expected, text)
+                self.assertEqual(result["status"], "ready")
+                if not complete:
+                    self.assertIn("자격 수집 커버리지: 75.0%", text)
+                    self.assertIn("긴 문장 질의 MRR: -", text)
+                if complete and exit_code:
+                    self.assertNotIn("75.0%", text)
+
+    def test_scorecard_timeout_or_candidate_failure_keeps_successful_build(self):
+        self.run.side_effect = subprocess.TimeoutExpired("scorecard", 4200)
+        result = builder_desktop.with_accuracy_scorecard(self.engine, self.result)
+        self.assertEqual(result["status"], "ready")
+        self.assertIn("정확도 측정 실패(TimeoutExpired)", format_result(result))
+        self.engine.candidate.side_effect = builder_desktop.BuilderError("candidate unavailable")
+        result = builder_desktop.with_accuracy_scorecard(self.engine, self.result)
+        self.assertEqual(result["status"], "ready")
+        self.assertIn("정확도 측정 실패(BuilderError)", format_result(result))
+        self.assertNotIn("candidate unavailable", format_result(result))
+        self.assertEqual(self.run.call_count, 1)
+
+    def test_scorecard_runs_after_excel_and_api_resume(self):
+        for kind, phase in (("excel-validation", 1), ("api-collection", 2), ("api-validation", 2)):
+            with self.subTest(kind=kind):
+                window = BuilderWindow.__new__(BuilderWindow)
+                window.selected_version = "a1"
+                window.engine = Mock()
+                window.engine.resume_kind.return_value = kind
+                window.engine.resume.return_value = self.result
+                window.start = Mock()
+                window.resume_selected()
+                self.assertEqual(window.start.call_args.kwargs["phase"], phase)
+                operation = window.start.call_args.args[1]
+                with patch.object(builder_desktop, "with_accuracy_scorecard") as measure:
+                    self.assertIs(operation(), measure.return_value)
+                    window.engine.resume.assert_called_once_with("a1")
+                    measure.assert_called_once_with(window.engine, self.result, window.report_progress)
+
+    def test_open_folder_uses_native_opener(self):
+        window = BuilderWindow.__new__(BuilderWindow)
+        for name, platform, opener in (("nt", "win32", None), ("posix", "darwin", "open"),
+                                       ("posix", "linux", "xdg-open")):
+            with (self.subTest(platform=platform), patch.object(builder_desktop, "os") as os_api,
+                  patch.object(builder_desktop, "sys") as sys_api,
+                  patch.object(builder_desktop.subprocess, "Popen") as popen):
+                os_api.name = name
+                sys_api.platform = platform
+                window.open_folder(self.root)
+                if opener is None:
+                    os_api.startfile.assert_called_once_with(str(self.root))
+                    popen.assert_not_called()
+                else:
+                    os_api.startfile.assert_not_called()
+                    popen.assert_called_once_with([opener, str(self.root)])
