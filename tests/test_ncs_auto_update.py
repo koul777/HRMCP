@@ -191,6 +191,37 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(env["OTHER"], "1")
 
 
+class DownloadTests(unittest.TestCase):
+    def _serve(self, payload: bytes, length: str | None = None):
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.headers = {"Content-Length": length} if length else {}
+        response.iter_content.return_value = [payload[i:i + 65536] for i in range(0, len(payload), 65536)]
+        session = mock.Mock()
+        session.post.return_value = response
+        return mock.patch.object(updater, "ncs_session", return_value=session)
+
+    def _xlsx(self) -> bytes:
+        import io
+        import zipfile
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as archive:
+            archive.writestr("xl/workbook.xml", os.urandom(2 * 1024 * 1024))
+        return buffer.getvalue()
+
+    def test_complete_download_without_length_is_kept(self):
+        with tempfile.TemporaryDirectory() as folder, self._serve(self._xlsx()):
+            path = updater.download_excel({"file": {}}, Path(folder))
+            self.assertTrue(path.is_file())
+
+    def test_truncated_download_without_length_is_rejected(self):
+        payload = self._xlsx()[: int(1.5 * 1024 * 1024)]
+        with tempfile.TemporaryDirectory() as folder, self._serve(payload):
+            with self.assertRaisesRegex(RuntimeError, "incomplete or damaged"):
+                updater.download_excel({"file": {}}, Path(folder))
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+
 class PipelineTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

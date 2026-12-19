@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -251,6 +252,15 @@ def download_excel(post: dict, directory: Path, timeout: int = 900) -> Path:
         with target.open("rb") as check:
             if check.read(4) != b"PK\x03\x04":
                 raise RuntimeError("downloaded attachment is not an xlsx (zip) file")
+        # Without Content-Length a cut-off transfer still starts with "PK";
+        # a full CRC pass over every member catches truncation and damage.
+        try:
+            with zipfile.ZipFile(target) as archive:
+                damaged = archive.testzip()
+        except zipfile.BadZipFile as exc:
+            raise RuntimeError("downloaded xlsx is incomplete or damaged") from exc
+        if damaged is not None:
+            raise RuntimeError(f"downloaded xlsx has a damaged member: {damaged}")
     except BaseException:
         target.unlink(missing_ok=True)
         raise
