@@ -126,12 +126,14 @@ class NcsSearchUnitTermTests(unittest.TestCase):
 
     def test_long_query_ranks_subject_words_beyond_the_fourth_word(self) -> None:
         query = "올해 정원 대비 현원을 분석해서 내년도 인력 운영 계획을 세우려고 합니다"
-        with patch.object(
-            search_core, "_select_ncs_search_unit_terms", return_value=([], {}, [])
-        ):
-            legacy = server.search_ncs(query, scope="unit", limit=3)
-        # The first four raw words reach ranking unresolved, so 대비 wins.
-        self.assertEqual(legacy["results"][0]["id"], "SAFE_READY")
+        with patch.object(search_core, "_ncs_search_sentence_order", return_value=([], False)):
+            with patch.object(
+                search_core, "_select_ncs_search_unit_terms", return_value=([], {}, [])
+            ):
+                legacy = server.search_ncs(query, scope="unit", limit=3)
+            # The first four raw words reach ranking unresolved, so 대비 wins.
+            self.assertEqual(legacy["results"][0]["id"], "SAFE_READY")
+            self.assertEqual(server.search_ncs(query, scope="unit", limit=3)["results"][0]["id"], "HR_PLAN")
 
         result = server.search_ncs(query, scope="unit", limit=3)
 
@@ -254,6 +256,17 @@ class NcsSearchUnitTermTests(unittest.TestCase):
         # figure sums matching words (근태관리, 근태) and only ranks terms.
         self.assertEqual(after[0], 1)
         self.assertGreaterEqual(after[1], 1)
+
+    def test_unit_lexicon_sees_a_change_that_is_still_in_the_wal_file(self) -> None:
+        with self._open_db() as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            with self._open_db() as conn:
+                before = search_core._ncs_search_unit_lexicon(conn)
+                self.assertIs(search_core._ncs_search_unit_lexicon(conn), before)
+            writer.execute("UPDATE competency_units SET unit_name_raw = '근태관리' WHERE rowid = 1")
+            writer.commit()
+            with self._open_db() as conn:
+                self.assertEqual(search_core._ncs_search_unit_lexicon(conn).counts("근태")[0], 1)
 
     def test_leaf_scopes_keep_the_original_bounded_tokens(self) -> None:
         query = "올해 정원 대비 현원을 분석해서 내년도 인력 운영 계획을 세우려고 합니다"

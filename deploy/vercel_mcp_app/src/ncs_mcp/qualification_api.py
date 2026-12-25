@@ -923,6 +923,18 @@ def search_qualification_links(
         clauses.append("(l.ablt_unit_typ_cd = ? OR l.ablt_unit_typ_nm = ?)")
         params.extend([unit_type, unit_type])
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    name_order, name_params = "", []
+    if qualification_name:
+        # 전기 means 전기기사, not 굴착기운전기능사: names that open with the word come first,
+        # and every qualification is listed once before any of them repeats for its next unit.
+        name_order = """
+            CASE WHEN qi.jm_nm = ? THEN 0 WHEN qi.jm_nm LIKE ? THEN 1 WHEN qi.jm_nm LIKE ? OR qi.jm_nm LIKE ? OR qi.jm_nm LIKE ? THEN 2 ELSE 3 END,
+            CASE WHEN qi.jm_nm = ? THEN 0 ELSE ROW_NUMBER() OVER (
+                PARTITION BY qi.jm_cd ORDER BY CASE WHEN l.ablt_unit_typ_cd = 'MAND' THEN 0 ELSE 1 END, l.unit_code
+            ) END,
+        """
+        name = qualification_name
+        name_params = [name, f"{name}%", f"% {name}%", f"%({name}%", f"%·{name}%", name]
     rows = conn.execute(
         f"""
         SELECT
@@ -938,11 +950,12 @@ def search_qualification_links(
         LEFT JOIN classifications c ON c.classification_id = cu.classification_id
         {where}
         ORDER BY
+            {name_order}
             CASE WHEN l.ablt_unit_typ_cd = 'MAND' THEN 0 ELSE 1 END,
             qi.jm_nm, l.unit_code
         LIMIT ?
         """,
-        params + [clamp_limit(limit, default=20, maximum=200)],
+        params + name_params + [clamp_limit(limit, default=20, maximum=200)],
     ).fetchall()
     return rows_to_dicts(rows)
 

@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import threading
+import unicodedata
 import time
 from functools import wraps
 from importlib.metadata import PackageNotFoundError, version as package_version
@@ -24,8 +25,9 @@ from typing import Annotated, Any, Callable
 
 import mcp.server.fastmcp.utilities.func_metadata as fastmcp_func_metadata
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import TextContent
-from pydantic import Field
+from pydantic import Field, ValidationError
 from starlette.responses import JSONResponse
 
 from ncs_mcp.config import load_settings
@@ -69,9 +71,19 @@ from ncs_mcp.qualification_api import (
 from ncs_mcp.contracts import PLAN_NCS_EDUCATION_PATH_TOOL, QUERY_ROUTE_SCHEMA
 from ncs_mcp.query_router import (
     CONTEXT_ROUTE_FINGERPRINT_VERSION,
+    EVIDENCE_ANALYSIS,
     NCS_SEARCH_CONTEXT_SCHEMA,
+    STRUCTURE_SEARCH,
+    TASK_TRAINING,
     aihr_plan_route_evidence,
+    asks_about_ncs_terms,
+    asks_without_a_job,
+    names_no_job,
     normalize_search_context_inputs,
+    REQUEST_PREDICATE_RE,
+    TRAINING_REQUEST_WORD_RE,
+    request_subjects,
+    without_requester,
     route_fingerprint_for_payload,
     route_ncs_query,
     strip_job_need_competency_tail,
@@ -101,11 +113,13 @@ from ncs_mcp.training_recommendation import (
     compact_ncs_education_plan_response as training_compact_education_plan_response,
     compact_training_task_response as training_compact_task_response,
     compact_training_transition_response as training_compact_transition_response,
+    count_training_courses as training_count_courses,
     get_training_course as training_get_course,
     recommend_training_for_task as training_recommend_for_task,
     recommend_training_transition as training_recommend_transition,
     resolve_ncs_query_scope as training_resolve_ncs_query_scope,
     search_training_courses as training_search_courses,
+    _split_training_methods as split_training_methods,
 )
 from ncs_mcp import tool_registry
 
@@ -163,23 +177,91 @@ MCP_SERVER_VERSION = resolve_mcp_server_version()
 MCP_INSTRUCTIONS = """
 HRMCP는 국가직무능력표준(NCS)의 분류, 능력단위, 능력단위요소, 수행준거,
 지식·기술·태도(KSA), 훈련과정과 온톨로지 근거를 조회하는 읽기 중심 서버입니다.
-도구 선택이 불확실하면 ncs_discover_tools를 먼저 호출하세요.
-ncs_search로 NCS 구조를 찾고 ncs_unit_detail로 수행준거와 KSA 근거를 확인합니다.
-ncs_training은 훈련과정을 검색하거나 과정 ID로 제한된 상세 링크를 반환합니다.
-ncs_analysis는 career_path, qualification, job_base, ontology 근거를 조회합니다.
-recommend_training_for_task는 NCS 과업과 KSA를 바탕으로 교육 후보를 제안합니다.
+- 업무에 맞는 능력단위, 분류 목록, 수행준거 문장 찾기: ncs_search
+- 능력단위코드 하나의 요소, 수행준거, KSA: ncs_unit_detail
+- 업무나 능력단위에 맞는 교육 추천: recommend_training_for_task
+- 과정 이름으로 훈련과정 찾기, 과정 ID 조회: ncs_training
+- 자격증, 경력개발경로, 직업기초능력: ncs_analysis의 mode
+- 위에서 고를 수 없을 때만 ncs_discover_tools를 부릅니다.
 결과는 HR 담당자가 검토할 초안과 근거이며 공식 NCS 정의, 자격 인정 또는 채용 판정이 아닙니다.
 """.strip()
 
 
-mcp = FastMCP("ncs-mcp", instructions=MCP_INSTRUCTIONS)
+_ARGUMENT_TYPE_GUIDES = {
+    "missing": "꼭 넣어야 하는 값입니다.",
+    "string_type": "글자로 넣으세요.",
+    "string_too_long": "{max_length}자까지 넣을 수 있습니다.",
+    "int_type": "정수로 넣으세요.",
+    "int_parsing": "정수로 넣으세요.",
+    "int_from_float": "정수로 넣으세요.",
+    "float_type": "숫자로 넣으세요.",
+    "float_parsing": "숫자로 넣으세요.",
+    "bool_type": "true나 false로 넣으세요.",
+    "bool_parsing": "true나 false로 넣으세요.",
+    "list_type": '["값1", "값2"]처럼 목록으로 넣으세요.',
+    "dict_type": '{{"major_code": "02"}}처럼 항목과 값을 짝지어 넣으세요.',
+}
+
+
+def _argument_problems(error: ValidationError) -> str:
+    """The arguments a tool could not read, in the words of a person filling them in."""
+    lines = []
+    for item in error.errors(include_url=False)[:5]:
+        guide = _ARGUMENT_TYPE_GUIDES.get(item["type"])
+        guide = guide.format(**item.get("ctx") or {}) if guide else _echo_input(item["msg"])
+        given = "" if item["type"] == "missing" else f" 받은 값: {_echo_input(item['input'], max_chars=40)}"
+        lines.append(f"- {_echo_input('.'.join(map(str, item['loc'])))}: {guide}{given}")
+    return "\n".join(["입력값을 읽지 못해 실행하지 않았습니다.", *lines])
+
+
+def _numbers_as_text(arguments: dict[str, Any], error: ValidationError) -> dict[str, Any] | None:
+    """The same arguments with 2 as "2", when a number in place of text is all that is wrong."""
+    fixed = dict(arguments)
+    for item in error.errors(include_url=False):
+        value = item["input"]
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        if item["type"] != "string_type" or len(item["loc"]) != 1 or type(value) is not int:
+            return None
+        fixed[str(item["loc"][0])] = str(value)
+    return fixed
+
+
+class _NcsFastMCP(FastMCP):
+    """FastMCP drops argument names a tool does not have; say so instead of looking obeyed."""
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        try:
+            result = await super().call_tool(name, arguments)
+        except ToolError as error:
+            problem = error.__cause__
+            if not isinstance(problem, ValidationError):
+                raise
+            fixed = _numbers_as_text(arguments, problem)
+            if fixed is None:
+                raise ToolError(_argument_problems(problem)) from problem
+            result = await super().call_tool(name, fixed)
+        tool = self._tool_manager.get_tool(name)
+        accepted = list(tool.fn_metadata.arg_model.model_fields) if tool else []
+        unused = [str(key) for key in arguments or {} if key not in accepted]
+        content = result[0] if isinstance(result, tuple) else result
+        if accepted and unused and isinstance(content, list) and content and isinstance(content[0], TextContent):
+            notice = (
+                f"이 도구에 없는 인자라 쓰지 않았습니다: {_echo_input(', '.join(unused))}. "
+                f"쓸 수 있는 인자: {', '.join(accepted)}"
+            )
+            content[0] = content[0].model_copy(update={"text": f"{notice}\n\n{content[0].text}"})
+        return result
+
+
+mcp = _NcsFastMCP("ncs-mcp", instructions=MCP_INSTRUCTIONS)
 # FastMCP 1.26 does not expose the low-level server's version parameter.  Set
 # its public initialization field explicitly so clients can distinguish code
 # and snapshot deployments without changing any endpoint or tool contract.
 mcp._mcp_server.version = MCP_SERVER_VERSION
 
 CURRENT_TRANSPORT = "stdio"
-PUBLIC_UNIT_DETAIL_MAX_CHARS = 7_600
+PUBLIC_UNIT_DETAIL_MAX_CHARS = 7_200
 PUBLIC_UNIT_ELEMENT_FIELDS = (
     "element_id",
     "element_no",
@@ -199,7 +281,21 @@ PUBLIC_JOB_BASE_LINK_FIELDS = (
     "confidence_score",
 )
 PUBLIC_SOURCE_FOOTER = "출처: 한국산업인력공단 NCS (공공데이터포털). 표준 원문: ncs.go.kr"
+PUBLIC_UNIT_DETAIL_INCLUDES = ("elements", "criteria", "ksa", "training", "qualification")
+# Clients of ncs_unit_detail read only the markdown. Most units fit the first
+# budget in full; larger ones fall back to a preview that names the focused call
+# (criteria-only or ksa-only), which uses the second budget.
+UNIT_DETAIL_FULL_MARKDOWN_CHARS = 6_000
+# Clients cannot reach rows that a list leaves out, so lists show every returned
+# row up to this many instead of a fixed five.
+PUBLIC_LIST_MAX_ROWS = 20
+PUBLIC_ANALYSIS_MAX_ROWS = 50
+PUBLIC_UNIT_QUALIFICATION_ROWS = 5
+TRAINING_DETAIL_MARKDOWN_CHARS = 3_000
+PUBLIC_LIST_MAX_CLASSIFICATIONS = 40
+UNIT_DETAIL_FOCUSED_MARKDOWN_CHARS = 16_000
 _RENDERED_MARKDOWN_ATTR = "_mcp_markdown"
+_RENDER_SOURCE_ATTR = "_mcp_render_source"
 _GOLD_MCP_FACADE: Any | None = None
 _GOLD_MCP_FACADE_LOCK = threading.Lock()
 
@@ -223,9 +319,17 @@ def _get_gold_mcp_facade():
 class RenderedToolPayload(dict[str, Any]):
     """Dict payload that also carries wire-only markdown for MCP text content."""
 
-    def __init__(self, *args: Any, markdown: str | None = None, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        markdown: str | None = None,
+        render_source: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(*args, **kwargs)
         setattr(self, _RENDERED_MARKDOWN_ATTR, markdown)
+        # Untrimmed rows for the markdown renderer; never part of the JSON payload.
+        setattr(self, _RENDER_SOURCE_ATTR, render_source)
 
 
 def _payload_markdown(result: Any) -> str | None:
@@ -474,8 +578,15 @@ def exact_filter(clauses: list[str], params: list[Any], column: str, value: str 
         params.append(value)
 
 
+# Characters nobody sees: they reorder or hide the text around them, or end it early.
+_UNSEEN_CHARACTERS_RE = re.compile(
+    "[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb\U000e0000-\U000e007f]"
+)
+
+
 def _clean_markdown_text(value: Any) -> str:
-    return re.sub(r"\s+", " ", "" if value is None else str(value)).strip()
+    text = _UNSEEN_CHARACTERS_RE.sub("", "" if value is None else str(value))
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def _markdown_cell(value: Any) -> str:
@@ -490,6 +601,18 @@ def _short_markdown_text(value: Any, *, max_chars: int = 40) -> str:
     if len(text) <= max_chars:
         return text
     return f"{text[: max_chars - 1]}…"
+
+
+def _echo_input(value: Any, *, max_chars: int = 80) -> str:
+    """Repeat a caller's value on one line so it cannot pass for our own headings or links."""
+    text = _PERSONAL_NUMBER.sub(_PERSONAL_NUMBER_MASK, _clean_markdown_text(value))
+    return _short_markdown_text(text, max_chars=max_chars).translate(_ECHO_INPUT_TABLE)
+
+
+# Resident registration and mobile numbers, only as written with hyphens: 0101020108 is a unit number.
+_PERSONAL_NUMBER = re.compile(r"(?<![\d-])(?:\d{6}-[1-8]\d{6}|01[016-9]-\d{3,4}-\d{4})(?![\d-])")
+_PERSONAL_NUMBER_MASK = "(개인정보 번호 가림)"
+_ECHO_INPUT_TABLE = str.maketrans({"[": "［", "]": "］", "`": "'", "<": "＜", ">": "＞"})
 
 
 def _markdown_table(headers: list[str], rows: list[list[Any]]) -> str:
@@ -529,6 +652,13 @@ def _append_markdown_footer(lines: list[str], audit: dict[str, Any] | None) -> s
 MAX_PUBLIC_NEXT_ACTIONS = 3
 
 
+_DISCOVER_ACTION_PARAMS = {
+    "ncs_search": ("query", "classification_filter", "job_scope"),
+    "ncs_analysis": ("mode", "query"),
+    "recommend_training_for_task": ("query",),
+}
+
+
 def _next_action(tool: str, purpose: str, **arguments: Any) -> dict[str, Any]:
     return {"tool": tool, "arguments": arguments, "purpose": purpose}
 
@@ -545,6 +675,40 @@ def _search_result_unit_codes(rows: Any) -> list[str]:
     return codes
 
 
+_FORM_REQUEST_RE = re.compile(r"(?:양식|서식|예시|샘플|템플릿)$")
+
+
+def _searched_words(result: dict[str, Any]) -> str | None:
+    """The words the units were searched with, when they are not simply the query."""
+    unit_terms = result.get("unit_query_terms") or {}
+    words = str(result.get("unit_query") or result.get("normalized_query") or "").split()
+    if unit_terms.get("terms") and len(words) <= 4:
+        searched = [str(unit_terms["resolved_from"].get(word, word)) for word in words]
+    else:
+        searched = [str(term) for term in unit_terms.get("terms") or [" ".join(words)]]
+    asked = _clean_markdown_text(result.get("query")).casefold()
+    if not any(searched) or " ".join(searched).casefold() == asked:
+        return None
+    return _echo_input(", ".join(searched[:8]))
+
+
+def _named_classification(result: dict[str, Any]) -> dict[str, Any] | None:
+    """The 세분류 the query names (인사, 노무관리), when a unit of it was found."""
+    resolved = (result.get("unit_query_terms") or {}).get("resolved_from") or {}
+    words = str(result.get("normalized_query") or "").split()
+    subject = re.sub(r"\W", "", "".join(str(resolved.get(word, word)) for word in words)).casefold()
+    # 인사업무 and 인사담당자 are the 세분류 인사 too.
+    subjects = {subject, re.sub(r"(?:업무|직무|담당자?|실무자?|부서|팀)+$", "", subject)} - {""}
+    for row in result.get("results") or []:
+        path = row.get("path") if isinstance(row, dict) and row.get("type") == "unit" else None
+        name = (path.get("sub") or path.get("sub_name")) if isinstance(path, dict) else None
+        code = str(row.get("id") or "") if name else ""
+        if re.fullmatch(r"\d{10}(?:_\w+)?", code) and re.sub(r"\W", "", str(name)).casefold() in subjects:
+            levels = ("major_code", "middle_code", "small_code", "sub_code")
+            return {"name": name, "codes": {level: code[2 * i: 2 * i + 2] for i, level in enumerate(levels)}}
+    return None
+
+
 def _search_retry_scope(arguments: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
     """The hard scope of a search, so a suggested retry cannot widen it."""
     scope: dict[str, Any] = {}
@@ -556,6 +720,29 @@ def _search_retry_scope(arguments: dict[str, Any], result: dict[str, Any]) -> di
         if isinstance(value, str) and value.strip():
             scope[key] = value
     return scope
+
+
+def _missing_unit_actions(tool_name: str, error: dict[str, Any], typed: str) -> list[dict[str, Any]]:
+    """Where a unit code without a result leads; never back to a lookup of the same code."""
+    if error.get("outside_classification"):
+        return [_next_action(tool_name, "분류 없이 이 능력단위로 추천 받기", unit_code=error["registered_unit_code"])]
+    if error.get("registered_unit_code"):
+        return [_next_action("ncs_unit_detail", "능력단위요소·수행준거·KSA 확인", unit_code=error["registered_unit_code"])]
+    versions = error.get("unit_code_candidates") or []
+    if versions:
+        retry = tool_name if tool_name == "recommend_training_for_task" else "ncs_unit_detail"
+        return [_next_action(retry, "등록된 버전으로 조회", unit_code=code) for code in versions]
+    classification = error.get("unit_classification")
+    if classification:
+        return [
+            _next_action(
+                "ncs_search", f"세분류 '{classification['name']}'의 능력단위 모두 보기", query="",
+                classification_filter=classification["codes"],
+            )
+        ]
+    if re.fullmatch(r"\d{4,}(?:_\w*)?", typed):
+        return [_next_action("ncs_search", "분류 목록에서 코드와 이름 확인", query="")]
+    return [_next_action("ncs_search", "이름이나 업무 표현으로 능력단위 찾기", query=typed, scope="unit")] if typed else []
 
 
 def _public_next_actions(
@@ -573,23 +760,65 @@ def _public_next_actions(
     actions: list[dict[str, Any]] = []
     if tool_name == "ncs_search":
         query = _clean_markdown_text(arguments.get("query"))
-        if ok:
+        classifications = result.get("classifications")
+        if ok and isinstance(classifications, list) and classifications:
+            units = result.get("units")
+            if units:
+                actions = [
+                    _next_action("ncs_unit_detail", "능력단위요소·수행준거·KSA 확인", unit_code=units[0]["unit_code"])
+                ]
+            else:
+                codes = {
+                    key: classifications[0][key]
+                    for key in ("major_code", "middle_code", "small_code", "sub_code") if classifications[0].get(key)
+                }
+                if codes:
+                    actions = [
+                        _next_action("ncs_search", "세분류 하나의 능력단위 모두 보기", query="", classification_filter=codes)
+                    ]
+        elif ok:
             codes = _search_result_unit_codes(result.get("results"))
+            whole = _named_classification(result)
             actions = [
                 _next_action("ncs_unit_detail", "능력단위요소·수행준거·KSA 확인", unit_code=code)
-                for code in codes[:2]
+                for code in codes[: 1 if whole else 2]
             ]
+            if whole:
+                actions.append(
+                    _next_action(
+                        "ncs_search", f"세분류 '{whole['name']}'의 능력단위 모두 보기", query="",
+                        classification_filter=whole["codes"],
+                    )
+                )
             if codes:
                 actions.append(
                     _next_action("recommend_training_for_task", "이 능력단위 과업에 맞는 훈련과정 후보 확인", unit_code=codes[0])
                 )
+        elif error.get("unknown_classification"):
+            actions = [_next_action("ncs_search", "분류 목록에서 코드와 이름 확인", query="")]
+        elif error.get("code") == "missing_task_locator":
+            actions = [_next_action("ncs_search", "직무 이름을 모르면 분류 목록에서 고르기", query="")]
+        elif error.get("code") == "route_context_required" and error.get("job_name") and not (query and arguments.get("job_scope")):
+            scope = _effective_ncs_scope_filter(arguments.get("classification_filter"))
+            actions = [_next_action(
+                "ncs_search", "이름으로 찾아 맞는 분류 고르기", query=_clean_markdown_text(error["job_name"]), scope="unit",
+                **({"classification_filter": scope} if scope else {}),
+            )]
         elif str(error.get("code") or "").upper() == "NOT_FOUND" and query:
             # A retry must stay inside the caller's hard scope; never suggest an unscoped route.
             scope = _search_retry_scope(arguments, result)
-            purpose = "같은 분류 범위에서 도구와 질의 다시 확인" if scope else "질의에 맞는 도구와 분류 범위 다시 확인"
-            actions = [_next_action("ncs_discover_tools", purpose, intent=query, **scope)]
+            if not scope and _UNIT_CODE_RE.match(query):
+                actions = _missing_unit_actions(tool_name, error, query)
+            elif error.get("shorter_query"):
+                actions = [_next_action(
+                    "ncs_search", "능력단위에 있는 짧은 말로 다시 찾기", query=error["shorter_query"], scope="unit", **scope
+                )]
+            else:
+                purpose = "같은 분류 범위에서 도구와 질의 다시 확인" if scope else "질의에 맞는 도구와 분류 범위 다시 확인"
+                actions = [_next_action("ncs_discover_tools", purpose, intent=query, **scope)]
     elif tool_name == "ncs_unit_detail" and ok:
-        unit_code = arguments.get("unit_code")
+        unit = result.get("unit")
+        unit_code = (unit.get("unit_code") if isinstance(unit, dict) else None) or arguments.get("unit_code")
         include = set(arguments.get("include") or ["elements", "criteria", "ksa"])
         if isinstance(unit_code, str) and unit_code:
             if not {"training", "qualification"} <= include:
@@ -603,6 +832,81 @@ def _public_next_actions(
                 )
             actions.append(_next_action("recommend_training_for_task", "과업 근거 기반 훈련과정 추천", unit_code=unit_code))
             actions.append(_next_action("ncs_analysis", "경력개발경로 확인", mode="career_path", unit_code=unit_code))
+    elif tool_name == "ncs_discover_tools" and ok:
+        route = result.get("query_route") or {}
+        alternative = result.get("available_alternative")
+        search_context = route.get("search_context") or {}
+        scope = _effective_ncs_scope_filter(arguments.get("classification_filter"))
+        if alternative:
+            if alternative["arguments"]:
+                actions = [_next_action(alternative["tool"], "직무나 과업 이름으로 훈련과정 후보 확인", **alternative["arguments"], **scope)]
+        elif route.get("available") and "query" in (route.get("missing_params") or []):
+            actions = [_next_action(
+                "ncs_search", "직무 이름을 모르면 분류 목록에서 고르기", query="", **({"classification_filter": scope} if scope else {})
+            )]
+        elif route.get("available") and search_context.get("needs_context") and (route.get("params") or {}).get("job_scope"):
+            actions = [_next_action(
+                "ncs_search", "이름으로 찾아 맞는 분류 고르기", query=_clean_markdown_text(route["params"]["job_scope"]), scope="unit",
+                **({"classification_filter": scope} if scope else {}),
+            )]
+        elif route.get("available") and not route.get("missing_params") and not search_context.get("needs_context"):
+            allowed = _DISCOVER_ACTION_PARAMS.get(str(route.get("tool")), ())
+            params = {
+                key: value
+                for key, value in (route.get("params") or {}).items()
+                if key in allowed and value not in (None, "", {}, [])
+            }
+            if params.get("classification_filter"):
+                params.pop("job_scope", None)  # already resolved into the filter
+            if params:
+                if route["tool"] == "recommend_training_for_task":
+                    params.update(scope)
+                actions = [_next_action(str(route["tool"]), "바로 호출", **params)]
+    elif tool_name == "recommend_training_for_task":
+        query = _clean_markdown_text(arguments.get("query"))
+        codes = {
+            key: arguments[key]
+            for key in ("major_code", "middle_code", "small_code", "sub_code") if arguments.get(key)
+        }
+        if error.get("unknown_classification"):
+            actions = [_next_action("ncs_search", "분류 목록에서 코드와 이름 확인", query="")]
+        elif error.get("code") == "NOT_FOUND" and (arguments.get("unit_code") or error.get("registered_unit_code")):
+            actions = _missing_unit_actions(tool_name, error, _clean_markdown_text(arguments.get("unit_code")))
+        elif error.get("code") == "missing_task_locator":
+            actions = [
+                _next_action(
+                    "ncs_search", "목록에서 능력단위를 골라 코드 확인", query="",
+                    **({"classification_filter": codes} if codes else {}),
+                )
+            ]
+        elif ok:
+            courses = result.get("recommended_courses") or result.get("recommendations") or []
+            top = courses[0] if courses and isinstance(courses[0], dict) else {}
+            course_id = top.get("training_course_id") or (top.get("training_course") or {}).get("training_course_id")
+            if course_id is not None:
+                actions = [_next_action("ncs_training", "1순위 과정 상세와 연결 능력단위 확인", training_course_id=course_id)]
+            family = _clean_markdown_text((top.get("training_course") or {}).get("ncs_subd_cdnm"))
+            if family and len(courses) < 3:
+                actions.append(_next_action("ncs_training", f"세분류 '{family}'의 다른 과정과 훈련시간 보기", query=family))
+            scope = result.get("resolved_scope") or {}
+            if len(scope.get("unit_codes") or []) > 1 and scope.get("sub_code"):
+                codes = {key: scope[key] for key in ("major_code", "middle_code", "small_code", "sub_code")}
+                actions.append(_next_action("ncs_search", "이 세분류의 능력단위 모두 보기", query="", classification_filter=codes))
+        elif result.get("needs_clarification") and query:
+            subject = re.sub(r"\s+", "", str((result.get("query_resolution") or {}).get("query") or query))
+            actions = [
+                _next_action(tool_name, f"'{unit['unit_name']}' 기준으로 추천 받기", unit_code=unit["unit_code"])
+                for unit in ((result.get("clarification") or {}).get("units") or [])[:1]
+                if subject in re.sub(r"\s+", "", str(unit["unit_name"]))
+            ]
+            actions.append(
+                _next_action(
+                    "ncs_search", "능력단위를 골라 코드 확인", query=query, scope="unit",
+                    **({"classification_filter": codes} if codes else {}),
+                )
+            )
+    elif tool_name in {"ncs_unit_detail", "ncs_analysis"} and arguments.get("unit_code") and str(error.get("code") or "").upper() == "NOT_FOUND":
+        actions = _missing_unit_actions(tool_name, error, _clean_markdown_text(arguments.get("unit_code")))
     elif tool_name == "ncs_training" and ok and arguments.get("training_course_id") is None:
         for row in result.get("training_courses") or []:
             course = row.get("training_course") if isinstance(row, dict) else None
@@ -616,7 +920,24 @@ def _public_next_actions(
         unit_code = arguments.get("unit_code")
         if isinstance(unit_code, str) and unit_code:
             actions.append(_next_action("ncs_unit_detail", "능력단위요소·수행준거·KSA 확인", unit_code=unit_code))
+    elif tool_name == "ncs_analysis" and error.get("code") == "NOT_FOUND" and arguments.get("query") and not arguments.get("unit_code"):
+        subject = (_analysis_subjects(arguments["query"]) or [_clean_markdown_text(arguments["query"])])[-1]
+        why = "업무에 맞는 능력단위 보기" if error.get("data_missing") else "능력단위코드를 찾아 unit_code로 다시 조회"
+        actions = [_next_action("ncs_search", why, query=subject, scope="unit")]
     return actions[:MAX_PUBLIC_NEXT_ACTIONS]
+
+
+def _plain_argument(value: Any) -> Any:
+    """A caller's own text inside a suggested call, without links or characters nobody sees."""
+    if isinstance(value, dict):
+        return {_plain_argument(key): _plain_argument(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_plain_argument(item) for item in value]
+    if not isinstance(value, str):
+        return value
+    text = _UNSEEN_CHARACTERS_RE.sub("", value).translate(_ECHO_INPUT_TABLE)
+    # Nothing is found by a personal number, so the suggested call leaves it out.
+    return " ".join(_PERSONAL_NUMBER.sub(" ", text).split()) if _PERSONAL_NUMBER.search(text) else text
 
 
 def _next_actions_markdown(result: dict[str, Any], renderer: str | None) -> list[str]:
@@ -624,17 +945,19 @@ def _next_actions_markdown(result: dict[str, Any], renderer: str | None) -> list
     if not isinstance(actions, list) or not actions:
         return []
     lines = ["### 다음 단계"]
-    if result.get("ok") is False and renderer == "ncs_search":
+    if result.get("ok") is False and renderer == "ncs_search" and not (result.get("error") or {}).get("unknown_classification"):
         scoped = any("classification_filter" in (action.get("arguments") or {}) or "job_scope" in (action.get("arguments") or {})
                      for action in actions)
-        if scoped:
+        if (result.get("error") or {}).get("code") == "route_context_required" or result["error"].get("unknown_unit_code"):
+            pass  # nothing was searched yet, or other words do not help a wrong number
+        elif scoped:
             lines.append("이 분류 범위 안에서 결과가 없습니다. 같은 범위에서 핵심어를 바꿔 다시 찾고, "
                          "범위 밖에서 찾은 결과를 이 범위의 근거로 쓰지 마세요.")
         else:
             lines.append("결과 없음이 자료가 없다는 뜻은 아닙니다. 핵심어를 줄이거나 다른 표현으로 다시 검색하세요.")
     for action in actions:
         arguments = ", ".join(
-            f"{key}={json.dumps(value, ensure_ascii=False)}"
+            f"{key}={json.dumps(_plain_argument(value), ensure_ascii=False)}"
             for key, value in (action.get("arguments") or {}).items()
         )
         lines.append(f"- `{action.get('tool')}`({arguments}): {action.get('purpose')}")
@@ -662,10 +985,8 @@ def _classification_path_text(path: dict[str, Any] | None) -> str:
     if not isinstance(path, dict):
         return "-"
     values = [
-        path.get("major"),
-        path.get("middle"),
-        path.get("small"),
-        path.get("sub"),
+        path.get(level) or path.get(f"{level}_name")
+        for level in ("major", "middle", "small", "sub")
     ]
     parts = [
         _clean_markdown_text(value)
@@ -680,18 +1001,33 @@ def _render_ncs_search_markdown(result: dict[str, Any]) -> str | None:
     query = _clean_markdown_text(result.get("query")) or "(분류 목록)"
     classifications = result.get("classifications")
     if isinstance(classifications, list) and classifications:
-        visible = classifications[:5]
+        visible = classifications[:PUBLIC_LIST_MAX_CLASSIFICATIONS]
+        total = max(int(result.get("total_count") or 0), len(classifications))
         lines = [
             "## NCS 분류 목록",
-            _returned_total_line(len(classifications), len(visible)) or "",
-            "",
+            _returned_total_line(total, len(visible)) or "",
         ]
+        if result.get("filter_note"):
+            lines.append(f"- {result['filter_note']}")
+        divisions = result.get("divisions")
+        if isinstance(divisions, dict):
+            names = ", ".join(f"{item['code']} {item['name']}" for item in divisions["items"])
+            lines.append(f"- {divisions['label']} {len(divisions['items'])}개: {names}")
+        if len(visible) < total:
+            lines.append(
+                '- 범위를 좁히려면 `classification_filter={"major_code": "02", "middle_code": "02"}`처럼 '
+                "분류코드를 지정하세요."
+            )
+        lines.append("")
         lines.append(
             _markdown_table(
-                ["분류ID", "분류경로", "능력단위 수"],
+                ["분류코드", "분류경로", "능력단위 수"],
                 [
                     [
-                        row.get("classification_id"),
+                        "-".join(
+                            str(row.get(f"{level}_code") or "")
+                            for level in ("major", "middle", "small", "sub")
+                        ),
                         _classification_path_text(row),
                         row.get("unit_count"),
                     ]
@@ -699,13 +1035,26 @@ def _render_ncs_search_markdown(result: dict[str, Any]) -> str | None:
                 ],
             )
         )
+        units = result.get("units")
+        if isinstance(units, list) and units:
+            lines.extend(["", f"### 능력단위 {len(units)}건", ""])
+            lines.append(
+                _markdown_table(
+                    ["능력단위명", "수준", "능력단위코드"],
+                    [[row.get("unit_name"), row.get("unit_level"), row.get("unit_code")] for row in units],
+                )
+            )
         return _append_markdown_footer(lines, result.get("audit"))
     if not isinstance(rows, list) or not rows:
         return None
-    visible = rows[:5]
+    visible = rows[:PUBLIC_LIST_MAX_ROWS]
     returned = int(result.get("returned") or len(rows))
     offset = int(result.get("offset") or 0)
-    next_offset = result.get("next_offset")
+    # Point at the first row not shown; the payload's own next_offset would skip
+    # the rows that were returned but left out of this table.
+    next_offset = (
+        offset + len(visible) if len(visible) < len(rows) else result.get("next_offset")
+    )
     counts_by_type = result.get("counts_by_type")
     table_rows: list[list[Any]] = []
     other_rows: list[list[Any]] = []
@@ -728,12 +1077,22 @@ def _render_ncs_search_markdown(result: dict[str, Any]) -> str | None:
                     row.get("unit_level"),
                     _classification_path_text(row.get("path")),
                     row.get("id"),
+                    ", ".join(row.get("task_evidence_words") or []),
                 ]
             )
-    lines = [f"## NCS 검색 결과: {query}"]
-    count_line = _returned_total_line(returned, len(visible))
-    if count_line:
-        lines.append(f"{count_line} (최대 5건 미리보기)")
+    headers = ["능력단위명", "수준", "분류경로", "능력단위코드", "수행준거·KSA에 있는 말"]
+    if not any(row[-1] for row in table_rows):
+        headers, table_rows = headers[:-1], [row[:-1] for row in table_rows]
+    lines = [f"## NCS 검색 결과: {_echo_input(query)}"]
+    lines.extend(f"- {result[key]}" for key in ("scope_note", "filter_note") if result.get(key))
+    # The search does not count past this page, so '5건 중 5건' would read as the whole answer.
+    lines.append(
+        f"{offset + 1}~{offset + len(visible)}번째 결과입니다. 뒤에 더 있습니다."
+        if next_offset is not None
+        else f"{offset + 1}~{offset + len(visible)}번째 결과입니다. 여기까지가 전부입니다."
+        if offset
+        else _returned_total_line(returned, len(visible))
+    )
     if isinstance(counts_by_type, dict):
         type_summary = ", ".join(
             f"{item_type} {int(count)}건"
@@ -747,12 +1106,46 @@ def _render_ncs_search_markdown(result: dict[str, Any]) -> str | None:
         lines.append(
             f"- 다음 페이지: 같은 질의와 범위에 `offset={int(next_offset)}`을 지정하세요."
         )
+    if len(str(result.get("query") or "").split()) > NCS_SEARCH_MAX_QUERY_WORDS:
+        lines.append(
+            f"- 질문이 길어 앞의 낱말 {NCS_SEARCH_MAX_QUERY_WORDS}개만 썼습니다. "
+            "찾을 업무를 하나씩 나눠 찾으면 더 정확합니다."
+        )
+    if table_rows:
+        searched = _searched_words(result)
+        if result.get("unit_sentence_match"):
+            lines.append(
+                "- 질문이 길어 문장 전체를 능력단위의 이름, 정의, 요소, 수행준거와 견주었습니다. "
+                "맞는 것이 없거나 업무가 여럿이면 업무마다 한두 낱말로 다시 찾으세요. 예: 원천징수"
+            )
+        elif searched:
+            lines.append(f"- 능력단위를 찾은 말: {searched}")
+        if result.get("unit_query") and _FORM_REQUEST_RE.search(str(result.get("normalized_query"))):
+            lines.append("- NCS 자료에는 양식이나 예시 문서가 없습니다. 그 일을 하는 능력단위를 찾았습니다.")
+    if (result.get("search_context") or {}).get("needs_context"):
+        lines.append(
+            "- 여러 분야가 섞여 있습니다. 찾는 업무의 분야를 알면 좁혀서 다시 찾으세요. 예: 총무·인사는 "
+            '`classification_filter={"major_code": "02", "middle_code": "02"}`'
+            "(능력단위코드 앞 두 자리가 대분류, 다음 두 자리가 중분류)"
+        )
     lines.append("")
     if table_rows:
         lines.append(
+            _markdown_table(headers, table_rows)
+        )
+    partial = result.get("partial_unit_matches")
+    if partial:
+        lines.extend(["", "### 찾은 말이 일부만 맞는 능력단위", ""])
+        lines.append(
             _markdown_table(
-                ["능력단위명", "수준", "분류경로", "능력단위코드"],
-                table_rows,
+                ["능력단위명", "수준", "분류경로", "능력단위코드", "맞은 말"],
+                [
+                    [
+                        row.get("text"), row.get("unit_level"), _classification_path_text(row.get("path")),
+                        row.get("id"), ", ".join(row.get("matched_tokens") or row.get("task_evidence_words") or []),
+                    ]
+                    for row in partial
+                ],
             )
         )
     if other_rows:
@@ -770,27 +1163,64 @@ def _render_ncs_search_markdown(result: dict[str, Any]) -> str | None:
 _PUBLIC_MARKDOWN_RENDERERS["ncs_search"] = _render_ncs_search_markdown
 
 
+_JOB_NAME_MISSING = "직무나 업무 이름이 없어 아직 조회할 수 없습니다. 어느 직무인지 사용자에게 물어보세요. 예: 급여 계산, 시설관리, 홍보"
+_CAN_DO = (
+    "- 할 수 있는 일: 직무·능력단위 찾기(`ncs_search`), 직무기술서에 쓸 수행준거·지식·기술·태도(`ncs_unit_detail`), "
+    "훈련과정 추천(`recommend_training_for_task`), 자격·경력개발경로·직업기초능력(`ncs_analysis`)"
+)
+_JOB_NAME_GUIDE = (f"- {_JOB_NAME_MISSING}", _CAN_DO)
+_NCS_TERM_GUIDE = (
+    "- 자료 구조: 대분류, 중분류, 소분류, 세분류 아래에 능력단위가 있습니다. 능력단위마다 코드(예: 0202020103_23v4), "
+    "수준(1~8), 능력단위요소가 있고, 요소마다 수행준거(할 수 있어야 하는 일)와 KSA(지식·기술·태도)가 있습니다.",
+    _CAN_DO,
+)
+
+
+def _no_job_response(query: Any) -> dict[str, Any]:
+    """What to ask or explain when a question names no job, instead of units that share its 양식 or 방법."""
+    text = "\n".join(_NCS_TERM_GUIDE if asks_about_ncs_terms(query) else _JOB_NAME_GUIDE)
+    code = "missing_task_locator"
+    return tool_response(
+        {"error": {"code": code, **error_metadata(code), "message": text}, "content": [{"type": "text", "text": text}]},
+        data={},
+        ok=False,
+    )
+
+
 def _render_ncs_discover_tools_markdown(result: dict[str, Any]) -> str | None:
     route = result.get("query_route")
     if not isinstance(route, dict):
         return None
+    alternative = result.get("available_alternative")
+    alternative = alternative if isinstance(alternative, dict) else None
     lines = ["## NCS 도구 라우팅"]
     intent = _clean_markdown_text(result.get("intent"))
     if intent:
-        lines.append(f"- 질의: {intent}")
+        lines.append(f"- 질의: {_PERSONAL_NUMBER.sub(_PERSONAL_NUMBER_MASK, intent)}")
     lines.extend(
         [
-            f"- 추천 도구: `{route.get('tool') or '-'}`",
+            f"- 추천 도구: `{(alternative or route).get('tool') or '-'}`",
             f"- 시나리오: `{route.get('scenario') or '-'}`",
             f"- 신뢰도: `{route.get('confidence')}`",
         ]
     )
+    if alternative:
+        lines.append(f"- `{route.get('tool')}`는 이 서버에서 꺼져 있어 대신 쓸 도구를 안내합니다.")
+        return "\n".join(lines)
+    context = route.get("search_context") or {}
+    named_job = (route.get("params") or {}).get("job_scope")
+    if context.get("needs_context") and named_job:
+        lines.append(f"- 확인 필요: {_unresolved_scope_text(named_job, context, from_question=True)}")
     missing = route.get("missing_params")
-    if isinstance(missing, list) and missing:
+    if missing == ["query"] and asks_about_ncs_terms(result.get("intent")):
+        lines.extend(_NCS_TERM_GUIDE)
+    elif isinstance(missing, list) and missing:
         lines.append(
             "- 추가 입력 필요: "
             + ", ".join(f"`{_clean_markdown_text(item)}`" for item in missing)
         )
+        if "query" in missing:
+            lines.extend(_JOB_NAME_GUIDE)
     chain = route.get("expected_tool_chain")
     if isinstance(chain, list) and chain:
         lines.append(
@@ -803,36 +1233,145 @@ def _render_ncs_discover_tools_markdown(result: dict[str, Any]) -> str | None:
 _PUBLIC_MARKDOWN_RENDERERS["ncs_discover_tools"] = _render_ncs_discover_tools_markdown
 
 
+def _unit_detail_evidence_sections(
+    elements: list[dict[str, Any]],
+    *,
+    criteria_requested: bool,
+    ksa_requested: bool,
+    layout: str,
+) -> list[str]:
+    """Criteria and KSA: rows with ids, every text grouped by element, or a preview that says so."""
+
+    preview = layout == "preview"
+    lines: list[str] = []
+    if layout == "grouped":
+        for requested, key, title in (
+            (criteria_requested, "performance_criteria", "### 요소별 수행준거"),
+            (ksa_requested, "ksa", "### KSA 구분"),
+        ):
+            if not requested:
+                continue
+            total = sum(len(element.get(key) or []) for element in elements)
+            lines.extend(["", title, _returned_total_line(total, total) or "", ""])
+            for element in elements:
+                groups: dict[str, list[str]] = {}
+                for item in element.get(key) or []:
+                    groups.setdefault(str(item.get("ksa_type") or ""), []).append(
+                        f"  - {_clean_markdown_text(item.get('text'))}"
+                    )
+                for group, texts in groups.items():
+                    lines.extend([f"- 요소 {element.get('element_id')} {group}".rstrip(), *texts])
+        return lines
+    if criteria_requested:
+        rows = [
+            [
+                element.get("element_id"),
+                item.get("criteria_id"),
+                _short_markdown_text(item.get("text"), max_chars=46)
+                if preview
+                else item.get("text"),
+            ]
+            for element in (elements[:8] if preview else elements)
+            for item in (element.get("performance_criteria") or [])[: 1 if preview else None]
+        ]
+        total = sum(len(element.get("performance_criteria") or []) for element in elements)
+        lines.extend(["", "### 요소별 수행준거", _returned_total_line(total, len(rows)) or "", ""])
+        lines.append(_markdown_table(["요소ID", "수행준거ID", "수행준거"], rows))
+        if len(rows) < total:
+            lines.append('\n나머지 수행준거는 같은 코드에 `include=["criteria"]`를 지정하면 모두 나옵니다.')
+    if ksa_requested:
+        rows = [
+            [
+                element.get("element_id"),
+                item.get("ksa_type"),
+                item.get("ksa_id"),
+                _short_markdown_text(item.get("text"), max_chars=40)
+                if preview
+                else item.get("text"),
+            ]
+            for element in elements
+            for item in element.get("ksa") or []
+        ]
+        total = len(rows)
+        if preview:
+            rows = rows[:8]
+        lines.extend(["", "### KSA 구분", _returned_total_line(total, len(rows)) or "", ""])
+        lines.append(_markdown_table(["요소ID", "KSA 유형", "KSA ID", "내용"], rows))
+        if len(rows) < total:
+            lines.append('\n나머지 KSA는 같은 코드에 `include=["ksa"]`를 지정하면 모두 나옵니다.')
+    return lines
+
+
+def _unit_detail_link_sections(result: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    courses = result.get("training_courses")
+    if isinstance(courses, list):
+        lines.extend(["", "### 연결된 훈련과정", ""])
+        if courses:
+            rows = [_training_course_row(item) for item in courses]
+            lines.append(
+                _markdown_table(
+                    ["과정ID", "과정명", "훈련시간", "훈련방법"],
+                    [
+                        [
+                            row.get("training_course_id"),
+                            _short_markdown_text(row.get("compe_unit_name"), max_chars=42),
+                            row.get("train_time"),
+                            _training_methods_text(row.get("meth_name")),
+                        ]
+                        for row in rows
+                    ],
+                )
+            )
+        else:
+            lines.append("이 자료에 연결된 훈련과정이 없습니다.")
+    links = result.get("qualification_links")
+    if isinstance(links, list):
+        lines.extend(["", "### 연결된 자격", ""])
+        if links:
+            lines.append(
+                _markdown_table(
+                    ["자격코드", "자격명", "편성기준 버전", "필수·선택", "최소시간"],
+                    [
+                        [
+                            row.get("jm_cd"),
+                            _short_markdown_text(row.get("jm_nm"), max_chars=42),
+                            row.get("organ_std_ver_cd"),
+                            row.get("ablt_unit_typ_nm"),
+                            row.get("min_edu_trng_tm"),
+                        ]
+                        for row in links
+                    ],
+                )
+            )
+            if result.get("more_qualifications"):
+                code = (result.get("unit") or {}).get("unit_code")
+                lines.append(
+                    f'\n더 있습니다. 전체는 `ncs_analysis`(mode="qualification", unit_code="{code}", limit=50)로 확인하세요.'
+                )
+        else:
+            lines.append(
+                "이 자료에 연결된 자격이 없습니다. 자격 자료는 일부 능력단위만 수집되어 있어 "
+                "자격이 없다고 단정할 수 없습니다."
+            )
+    return lines
+
+
 def _render_ncs_unit_detail_markdown(result: dict[str, Any]) -> str | None:
     unit = result.get("unit")
-    elements = result.get("elements")
-    if not isinstance(unit, dict) or not isinstance(elements, list):
+    if not isinstance(unit, dict):
         return None
-    visible_elements = elements[:8]
-    criteria_requested = any(
-        isinstance(element, dict) and "performance_criteria" in element
-        for element in elements
-    )
-    ksa_requested = any(
-        isinstance(element, dict) and "ksa" in element
-        for element in elements
-    )
-    detail_meta = result.get("detail_meta")
-    detail_counts = (
-        detail_meta.get("counts", {})
-        if isinstance(detail_meta, dict)
-        else {}
-    )
-
-    def total_count(key: str, fallback: int) -> int:
-        count_meta = detail_counts.get(key)
-        if isinstance(count_meta, dict) and count_meta.get("total_count") is not None:
-            return int(count_meta["total_count"])
-        return fallback
-
+    elements = result.get("elements")
+    elements = elements if isinstance(elements, list) else []
     lines = [
         f"## 능력단위 상세: {_short_markdown_text(unit.get('unit_name'), max_chars=64)}"
     ]
+    resolution = result.get("query_resolution")
+    if isinstance(resolution, dict):
+        lines.append(
+            f"입력한 `{resolution.get('input_unit_code')}`에 해당하는 "
+            f"`{resolution.get('resolved_unit_code')}`를 조회했습니다."
+        )
     lines.append("")
     lines.append(
         _markdown_table(
@@ -846,95 +1385,44 @@ def _render_ncs_unit_detail_markdown(result: dict[str, Any]) -> str | None:
             ],
         )
     )
-    lines.append("")
-    lines.append("### 능력단위요소")
-    lines.append(
-        _returned_total_line(
-            total_count("elements", len(elements)),
-            len(visible_elements),
-        )
-        or ""
-    )
-    lines.append("")
-    element_headers = ["요소ID", "요소명", "수준"]
-    if criteria_requested:
-        element_headers.append("수행준거 수")
-    if ksa_requested:
-        element_headers.append("KSA 수")
-    element_rows: list[list[Any]] = []
-    for element in visible_elements:
-        element_row = [
-            element.get("element_id"),
-            element.get("element_name"),
-            element.get("element_level"),
-        ]
+    if unit.get("api_definition"):
+        lines.extend(["", f"정의: {_short_markdown_text(unit.get('api_definition'), max_chars=300)}"])
+    criteria_requested = any("performance_criteria" in element for element in elements)
+    ksa_requested = any("ksa" in element for element in elements)
+    if elements:
+        headers = ["요소ID", "요소명", "수준"]
         if criteria_requested:
-            element_row.append(len(element.get("performance_criteria") or []))
+            headers.append("수행준거 수")
         if ksa_requested:
-            element_row.append(len(element.get("ksa") or []))
-        element_rows.append(element_row)
-    lines.append(
-        _markdown_table(
-            element_headers,
-            element_rows,
-        )
+            headers.append("KSA 수")
+        rows: list[list[Any]] = []
+        for element in elements:
+            row = [element.get("element_id"), element.get("element_name"), element.get("element_level")]
+            if criteria_requested:
+                row.append(len(element.get("performance_criteria") or []))
+            if ksa_requested:
+                row.append(len(element.get("ksa") or []))
+            rows.append(row)
+        lines.extend(["", "### 능력단위요소", _returned_total_line(len(rows), len(rows)) or "", ""])
+        lines.append(_markdown_table(headers, rows))
+    links = _unit_detail_link_sections(result)
+    budget = (
+        UNIT_DETAIL_FOCUSED_MARKDOWN_CHARS
+        if result.get("evidence_focus")
+        else UNIT_DETAIL_FULL_MARKDOWN_CHARS
     )
-    if criteria_requested:
-        lines.append("")
-        lines.append("### 요소별 수행준거")
-        criteria_rows: list[list[Any]] = []
-        for element in visible_elements:
-            for criterion in (element.get("performance_criteria") or [])[:1]:
-                criteria_rows.append(
-                    [
-                        element.get("element_id"),
-                        criterion.get("criteria_id"),
-                        _short_markdown_text(criterion.get("text"), max_chars=46),
-                    ]
-                )
-        criteria_total = total_count(
-            "performance_criteria",
-            sum(len(element.get("performance_criteria") or []) for element in elements),
+    body = ""
+    for layout in ("rows", "grouped", "preview"):
+        evidence = _unit_detail_evidence_sections(
+            elements,
+            criteria_requested=criteria_requested,
+            ksa_requested=ksa_requested,
+            layout=layout,
         )
-        lines.append(_returned_total_line(criteria_total, len(criteria_rows)) or "")
-        lines.append("")
-        lines.append(
-            _markdown_table(
-                ["요소ID", "수행준거ID", "수행준거"],
-                criteria_rows,
-            )
-        )
-    if ksa_requested:
-        lines.append("")
-        lines.append("### KSA 구분")
-        ksa_rows: list[list[Any]] = []
-        for element in visible_elements:
-            for item in element.get("ksa") or []:
-                if len(ksa_rows) >= 8:
-                    break
-                ksa_rows.append(
-                    [
-                        element.get("element_id"),
-                        item.get("ksa_type"),
-                        item.get("ksa_id"),
-                        _short_markdown_text(item.get("text"), max_chars=40),
-                    ]
-                )
-            if len(ksa_rows) >= 8:
-                break
-        ksa_total = total_count(
-            "ksa",
-            sum(len(element.get("ksa") or []) for element in elements),
-        )
-        lines.append(_returned_total_line(ksa_total, len(ksa_rows)) or "")
-        lines.append("")
-        lines.append(
-            _markdown_table(
-                ["요소ID", "KSA 유형", "KSA ID", "내용"],
-                ksa_rows,
-            )
-        )
-    return _append_markdown_footer(lines, result.get("audit"))
+        body = _append_markdown_footer([*lines, *evidence, *links], result.get("audit"))
+        if len(body) <= budget:
+            break
+    return body
 
 
 _PUBLIC_MARKDOWN_RENDERERS["ncs_unit_detail"] = _render_ncs_unit_detail_markdown
@@ -947,28 +1435,45 @@ def _training_course_row(item: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
+def _training_methods_text(value: Any) -> str:
+    """'집체훈련현장실습' in the source is two methods without a separator."""
+    return ", ".join(split_training_methods(value))
+
+
 def _render_ncs_training_markdown(result: dict[str, Any]) -> str | None:
     training_courses = result.get("training_courses")
     if isinstance(training_courses, list):
         lines = ["## NCS 훈련과정"]
-        count_line = _returned_total_line(len(training_courses), min(len(training_courses), 3))
+        total = max(int(result.get("total_count") or 0), len(training_courses))
+        count_line = _returned_total_line(total, len(training_courses))
         if count_line:
             lines.append(count_line)
+        if total > len(training_courses):
+            lines.append("나머지는 `limit`을 늘리거나(최대 100) 과정명을 더 구체적으로 적어 찾으세요.")
+        resolution = result.get("query_resolution")
+        if isinstance(resolution, dict):
+            typed, used = (_echo_input(resolution.get(key)) for key in ("input_query", "resolved_query"))
+            lines.append(
+                f"이름이 '{used}'인 과정은 없어, ncs_search로 찾은 능력단위의 과정을 보여 줍니다."
+                if resolution.get("method") == "units_found_by_search"
+                else f"'{typed}' 대신 '{used}'(으)로 찾았습니다."
+            )
         lines.append("")
         rows = []
-        for item in training_courses[:3]:
+        for item in training_courses:
             course = _training_course_row(item)
             rows.append(
                 [
                     course.get("training_course_id"),
                     _short_markdown_text(course.get("compe_unit_name"), max_chars=42),
+                    course.get("ncs_subd_cdnm"),
                     course.get("train_time"),
-                    _short_markdown_text(course.get("meth_name"), max_chars=32),
+                    _training_methods_text(course.get("meth_name")),
                 ]
             )
         lines.append(
             _markdown_table(
-                ["과정ID", "과정명", "훈련시간", "훈련방법"],
+                ["과정ID", "과정명", "세분류", "훈련시간", "훈련방법"],
                 rows,
             )
         )
@@ -987,67 +1492,99 @@ def _render_ncs_training_markdown(result: dict[str, Any]) -> str | None:
                 course.get("training_course_id"),
                 course.get("compe_unit_name"),
                 course.get("train_time"),
-                course.get("meth_name"),
+                _training_methods_text(course.get("meth_name")),
             ]],
         )
     )
+    lines.append("")
+    for key, label in (
+        ("train_goal", "훈련목표"),
+        ("compe_unit_level", "수준"),
+        ("fac_name", "훈련시설"),
+    ):
+        if course.get(key):
+            lines.append(f"- {label}: {_short_markdown_text(course.get(key), max_chars=400)}")
+    if course.get("ncs_cl_cd") and not result.get("unit_links"):
+        lines.append(f"- 능력단위: `{_clean_markdown_text(course.get('ncs_cl_cd'))}`(공식 과정 자료에 적힌 코드)")
     link_meta = result.get("link_meta")
-    if isinstance(link_meta, dict):
-        lines.extend(["", "### 연결 요약", ""])
-        for key in (
-            "unit_links",
-            "concept_links",
-            "element_links",
-            "goal_concept_links",
-            "delivery_relations",
-        ):
-            meta = link_meta.get(key)
-            if not isinstance(meta, dict):
-                continue
-            count_line = _returned_total_line(
-                meta.get("total_count"),
-                meta.get("returned_count"),
-            )
-            if count_line:
-                lines.append(f"- `{key}`: {count_line}")
-    evidence_rows: list[list[Any]] = []
-    evidence_specs = (
-        ("unit_links", "능력단위"),
-        ("element_links", "능력단위요소"),
-        ("concept_links", "온톨로지 개념"),
-        ("goal_concept_links", "훈련목표 개념"),
-    )
-    for key, label in evidence_specs:
+    link_meta = link_meta if isinstance(link_meta, dict) else {}
+    body = ""
+    for concept_rows in (None, 3):
+        # Units and elements are always listed in full; concepts shrink first.
+        sections = _training_link_sections(result, link_meta, concept_rows=concept_rows)
+        body = _append_markdown_footer([*lines, *sections], result.get("audit"))
+        if len(body) <= TRAINING_DETAIL_MARKDOWN_CHARS:
+            break
+    return body
+
+
+def _training_link_sections(
+    result: dict[str, Any], link_meta: dict[str, Any], *, concept_rows: int | None
+) -> list[str]:
+    summary: list[str] = []
+    table: list[list[Any]] = []
+    unit_names = result.get("linked_unit_names") or {}
+    for key, label, limit in (
+        ("unit_links", "능력단위", None),
+        ("element_links", "능력단위요소", None),
+        ("concept_links", "온톨로지 개념", concept_rows),
+        ("goal_concept_links", "훈련목표 개념", concept_rows),
+    ):
         rows = result.get(key)
-        if not isinstance(rows, list) or not rows:
-            continue
-        row = rows[0]
-        evidence_rows.append(
-            [
-                label,
-                row.get("unit_code"),
-                row.get("element_id"),
-                row.get("concept_id"),
-                _short_markdown_text(
-                    row.get("element_name")
-                    or row.get("concept_name")
-                    or row.get("link_method"),
-                    max_chars=34,
-                ),
-            ]
-        )
-    if evidence_rows:
-        lines.extend(["", "### 연결 식별자", ""])
-        lines.append(
-            _markdown_table(
-                ["연결", "능력단위코드", "요소ID", "개념ID", "근거"],
-                evidence_rows,
+        rows = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+        shown = rows[:limit]
+        meta = link_meta.get(key)
+        total = meta.get("total_count") if isinstance(meta, dict) else len(rows)
+        unique = {
+            (row.get("unit_code"), row.get("element_id"), row.get("concept_id")): row for row in reversed(shown)
+        }
+        if total:
+            merged = f", 같은 항목을 합쳐 {len(unique)}개" if len(unique) < len(shown) else ""
+            more = f", 전부 보려면 `link_limit={min(total, 100)}`" if limit is None and total > len(rows) else ""
+            summary.append(f"- {label}(`{key}`): {_returned_total_line(total, len(shown))}{merged}{more}")
+        shown = list(reversed(unique.values()))
+        for row in shown:
+            table.append(
+                [
+                    label,
+                    row.get("unit_code"),
+                    row.get("element_id"),
+                    row.get("concept_id"),
+                    _short_markdown_text(
+                        row.get("element_name")
+                        or row.get("concept_name")
+                        or unit_names.get(row.get("unit_code"))
+                        or row.get("link_method"),
+                        max_chars=34,
+                    ),
+                ]
             )
-        )
-    return _append_markdown_footer(lines, result.get("audit"))
+    lines: list[str] = []
+    if summary:
+        lines.extend(["", "### 연결 요약", "", *summary])
+    if table:
+        lines.extend(["", "### 연결 식별자", ""])
+        lines.append(_markdown_table(["연결", "능력단위코드", "요소ID", "개념ID", "근거"], table))
+    return lines
 
 
 _PUBLIC_MARKDOWN_RENDERERS["ncs_training"] = _render_ncs_training_markdown
+
+
+def _analysis_note_lines(result: dict[str, Any]) -> list[str]:
+    lines = [result["mode_note"]] if result.get("mode_note") else []
+    lines.extend(result[key] for key in ("limit_note", "match_note") if result.get(key))
+    resolution = result.get("query_resolution")
+    if isinstance(resolution, dict) and resolution.get("method") == "unit_code_only":
+        lines.append(
+            f"이 능력단위에 `{_echo_input(resolution.get('input_query'))}`(이)라는 이름은 없어, 이름 조건 없이 연결된 자료를 보여 줍니다."
+        )
+    elif isinstance(resolution, dict):
+        target = resolution.get("resolved_query") or " ".join(
+            str(resolution[key]) for key in ("resolved_unit_name", "resolved_unit_code") if resolution.get(key)
+        )
+        lines.append(f"질의 보정: `{_echo_input(resolution.get('input_query'))}` 대신 `{target}`(으)로 조회했습니다.")
+    return lines
 
 
 def _render_ncs_analysis_markdown(result: dict[str, Any]) -> str | None:
@@ -1171,9 +1708,10 @@ def _render_ncs_analysis_markdown(result: dict[str, Any]) -> str | None:
     if isinstance(result.get("career_paths"), list):
         rows = result["career_paths"]
         lines = ["## 경력개발경로 분석"]
-        count_line = _returned_total_line(len(rows), min(len(rows), 5))
+        count_line = _returned_total_line(len(rows), min(len(rows), PUBLIC_ANALYSIS_MAX_ROWS))
         if count_line:
             lines.append(count_line)
+        lines.extend(_analysis_note_lines(result))
         lines.extend(
             [
                 "",
@@ -1187,7 +1725,7 @@ def _render_ncs_analysis_markdown(result: dict[str, Any]) -> str | None:
                             _short_markdown_text(row.get("position_name"), max_chars=24),
                             row.get("matched_unit_code"),
                         ]
-                        for row in rows[:5]
+                        for row in rows[:PUBLIC_ANALYSIS_MAX_ROWS]
                     ],
                 ),
             ]
@@ -1196,22 +1734,25 @@ def _render_ncs_analysis_markdown(result: dict[str, Any]) -> str | None:
     if isinstance(result.get("qualification_links"), list):
         rows = result["qualification_links"]
         lines = ["## 자격 연계 분석"]
-        count_line = _returned_total_line(len(rows), min(len(rows), 5))
+        count_line = _returned_total_line(len(rows), min(len(rows), PUBLIC_ANALYSIS_MAX_ROWS))
         if count_line:
             lines.append(count_line)
+        lines.extend(_analysis_note_lines(result))
         lines.extend(
             [
                 "",
                 _markdown_table(
-                    ["자격코드", "자격명", "능력단위코드", "최소시간"],
+                    ["자격코드", "자격명", "편성기준 버전", "능력단위코드", "필수·선택", "최소시간"],
                     [
                         [
                             row.get("jm_cd"),
                             _short_markdown_text(row.get("jm_nm"), max_chars=32),
+                            row.get("organ_std_ver_cd"),
                             row.get("unit_code"),
+                            row.get("ablt_unit_typ_nm"),
                             row.get("min_edu_trng_tm"),
                         ]
-                        for row in rows[:5]
+                        for row in rows[:PUBLIC_ANALYSIS_MAX_ROWS]
                     ],
                 ),
             ]
@@ -1221,6 +1762,15 @@ def _render_ncs_analysis_markdown(result: dict[str, Any]) -> str | None:
         rows = result["job_base_links"]
         summary = result.get("summary")
         lines = ["## 직업기초능력 분석"]
+        factors = result.get("competency_factors")
+        if isinstance(factors, dict) and factors:
+            total = sum(max(len(values), 1) for values in factors.values())
+            lines.append(_returned_total_line(total, total) or "")
+            lines.append(f"능력단위: `{rows[0].get('unit_code')}`")
+            lines.extend(_analysis_note_lines(result))
+            table = [[name, ", ".join(values)] for name, values in factors.items()]
+            lines.extend(["", _markdown_table(["직업기초능력", "하위요소"], table)])
+            return _append_markdown_footer(lines, result.get("audit"))
         if isinstance(summary, dict):
             count_line = _returned_total_line(summary.get("total_count"), summary.get("returned_count"))
             if count_line:
@@ -1242,19 +1792,12 @@ def _render_ncs_analysis_markdown(result: dict[str, Any]) -> str | None:
                 ),
             ]
         )
-        query_resolution = result.get("query_resolution")
-        if isinstance(query_resolution, dict):
-            lines.extend(
-                [
-                    "",
-                    f"질의 보정: `{query_resolution.get('input_query')}` -> `{query_resolution.get('resolved_unit_code')}`",
-                ]
-            )
+        lines.extend(_analysis_note_lines(result))
         return _append_markdown_footer(lines, result.get("audit"))
     if isinstance(result.get("concepts"), list):
         rows = result["concepts"]
         lines = ["## 온톨로지 분석"]
-        count_line = _returned_total_line(len(rows), min(len(rows), 5))
+        count_line = _returned_total_line(len(rows), min(len(rows), PUBLIC_ANALYSIS_MAX_ROWS))
         if count_line:
             lines.append(count_line)
         lines.extend(
@@ -1270,7 +1813,7 @@ def _render_ncs_analysis_markdown(result: dict[str, Any]) -> str | None:
                             row.get("relation_count"),
                             row.get("criteria_link_count"),
                         ]
-                        for row in rows[:5]
+                        for row in rows[:PUBLIC_ANALYSIS_MAX_ROWS]
                     ],
                 ),
             ]
@@ -1280,6 +1823,164 @@ def _render_ncs_analysis_markdown(result: dict[str, Any]) -> str | None:
 
 
 _PUBLIC_MARKDOWN_RENDERERS["ncs_analysis"] = _render_ncs_analysis_markdown
+
+
+def _unique_text(values: Any) -> str:
+    items = values if isinstance(values, list) else []
+    return ", ".join(dict.fromkeys(_clean_markdown_text(item) for item in items if item))
+
+
+def _plain_number_text(value: Any) -> Any:
+    """30.0 hours reads as 30."""
+    return f"{value:g}" if isinstance(value, float) else value
+
+
+def _training_condition_lines(requested: Any, courses: list[dict[str, Any]]) -> list[str]:
+    """Say which courses miss the hours or methods that were asked for."""
+    requested = requested if isinstance(requested, dict) else {}
+    fits = [(_clean_markdown_text(row.get("course_name")), row.get("delivery") or {}, " ".join(row.get("fit_summary") or [])) for row in courses]
+    lines = []
+    over = [f"{name}({_plain_number_text(delivery.get('hours'))}시간)" for name, delivery, fit in fits if "시간 조건 초과" in fit]
+    if over:
+        lines.append(f"요청한 {_plain_number_text(requested.get('preferred_max_hours'))}시간을 넘는 과정: {', '.join(over)}")
+    other = [name for name, _delivery, fit in fits if "훈련방식 불일치" in fit]
+    if other:
+        methods = ", ".join(_echo_input(method) for method in requested.get("preferred_methods") or [])
+        lines.append(f"요청한 방법({methods})으로 등록되지 않은 과정: {', '.join(other)}")
+    return lines
+
+
+def _render_recommend_training_markdown(result: dict[str, Any]) -> str | None:
+    """Course candidates as a short table; the full evidence stays in the JSON payload."""
+    if result.get("needs_clarification"):
+        clarification = result.get("clarification")
+        clarification = clarification if isinstance(clarification, dict) else {}
+        # The other candidates are KSA and element wording, not units to choose from.
+        candidates = clarification.get("units") or []
+        lines = [
+            "입력한 표현만으로는 NCS 직무 범위를 하나로 정할 수 없어 훈련과정을 추천하지 않았습니다. "
+            + (
+                "아래에서 맞는 능력단위를 골라 unit_code로 다시 요청하세요."
+                if clarification.get("units")
+                else "ncs_search로 능력단위를 고른 뒤 unit_code로 다시 요청하세요."
+            )
+        ]
+        if candidates:
+            lines.extend(["", "### 후보 능력단위", ""])
+            lines.append(
+                _markdown_table(
+                    ["능력단위명", "분류경로", "능력단위코드"],
+                    [
+                        [
+                            row.get("unit_name"),
+                            " > ".join(
+                                str(row[key])
+                                for key in ("major_name", "middle_name", "small_name", "sub_name")
+                                if row.get(key)
+                            ),
+                            row.get("unit_code"),
+                        ]
+                        for row in candidates[:5]
+                    ],
+                )
+            )
+        return _append_markdown_footer(lines, result.get("audit"))
+    if result.get("ok") is False:
+        return None
+    if isinstance(result.get("recommendations"), list):
+        result = training_compact_task_response(
+            result, recommendation_limit=max(1, len(result["recommendations"]))
+        )
+    courses = result.get("recommended_courses")
+    if not isinstance(courses, list):
+        return None
+    scope = result.get("scope_interpretation")
+    scope = scope if isinstance(scope, dict) else {}
+    lines = [f"## 훈련과정 추천: {_clean_markdown_text(scope.get('match_text')) or '-'}"]
+    task = result.get("source_task")
+    if isinstance(task, dict) and task.get("unit_code"):
+        lines.append(
+            f"기준 능력단위: {_clean_markdown_text(task.get('unit_name'))} (`{task.get('unit_code')}`)"
+        )
+        if int(scope.get("unit_count") or 0) > 1:
+            lines.append(
+                f"'{_echo_input(scope.get('match_text'))}'에는 능력단위가 {scope['unit_count']}개 있어 첫 번째를 기준으로 삼았습니다. "
+                "다른 능력단위를 기준으로 하려면 그 unit_code로 다시 요청하세요."
+            )
+    if not courses:
+        lines.append("추천할 훈련과정을 찾지 못했습니다.")
+        return _append_markdown_footer(lines, result.get("audit"))
+    # The official course file names one unit per course, so this match needs no KSA link.
+    registered = [
+        row.get("tier_label") == "참고 과정"
+        and isinstance(row.get("course_scope_fit"), dict)
+        and bool(row["course_scope_fit"].get("registered_unit_code"))
+        for row in courses
+    ]
+    if not any(registered) and all(row.get("tier_label") == "참고 과정" for row in courses):
+        lines.append("이 능력단위에 바로 연결된 훈련과정은 자료에 없습니다. 아래는 가까운 분류의 과정이니 내용이 맞는지 확인하세요.")
+    lines.extend(_training_condition_lines(result.get("requested"), courses))
+    table: list[list[Any]] = []
+    for row, same_unit in zip(courses, registered):
+        delivery = row.get("delivery") if isinstance(row.get("delivery"), dict) else {}
+        strength = row.get("evidence_strength_summary")
+        table.append(
+            [
+                row.get("rank"),
+                row.get("training_course_id"),
+                row.get("course_name"),
+                "공식 등록 과정" if same_unit else row.get("tier_label"),
+                _plain_number_text(delivery.get("level")),
+                _plain_number_text(delivery.get("hours")),
+                ", ".join(dict.fromkeys(
+                    method for value in delivery.get("methods") or [] for method in split_training_methods(value)
+                )),
+                "능력단위 코드 일치" if same_unit else strength.get("label") if isinstance(strength, dict) else None,
+            ]
+        )
+    lines.extend(["", _markdown_table(
+        ["순위", "과정ID", "과정명", "구분", "수준", "시간", "방법", "근거 정도"], table
+    )])
+    top = courses[0]
+    evidence = top.get("evidence_highlights")
+    evidence = evidence if isinstance(evidence, dict) else {}
+    lines.extend(["", f"### 1순위 근거: {_clean_markdown_text(top.get('course_name'))}"])
+    if registered[0]:
+        lines.append(f"- 이유: 공식 훈련과정 자료에 능력단위 '{_clean_markdown_text(top.get('course_name'))}'의 과정으로 등록되어 있습니다.")
+        if not any((top.get("coverage_counts") or {}).values()):
+            lines.append("- 확인하지 못한 것: 과정과 KSA를 하나씩 이은 자료가 없어, 어떤 지식·기술을 다루는지는 훈련목표로만 알 수 있습니다.")
+    elif top.get("rationale"):
+        lines.append(f"- 이유: {_clean_markdown_text(top.get('rationale'))}")
+    if top.get("course_goal"):
+        lines.append(f"- 훈련목표: {_short_markdown_text(top.get('course_goal'), max_chars=200)}")
+    for key, label in (
+        ("covered_elements", "다루는 능력단위요소"),
+        ("source_ksa", "관련 KSA(일부)"),
+        ("qualifications", "연결된 자격"),
+    ):
+        text = _unique_text(evidence.get(key))
+        if text:
+            lines.append(f"- {label}: {text}")
+    if result.get("disclaimer"):
+        lines.extend(["", _clean_markdown_text(result.get("disclaimer"))])
+    return _append_markdown_footer(lines, result.get("audit"))
+
+
+_PUBLIC_MARKDOWN_RENDERERS["recommend_training_for_task"] = _render_recommend_training_markdown
+
+
+_ERROR_GUIDES = {
+    "tool_not_executable_via_meta": (
+        "이 이름의 도구는 실행할 수 없습니다. ncs_discover_tools에 하려는 일을 적어 도구를 고르거나, "
+        "ncs_search로 직무와 능력단위를 먼저 찾으세요."
+    ),
+    "tool_disabled": (
+        "이 서버에서는 꺼져 있는 도구입니다. 훈련과정 추천은 recommend_training_for_task, "
+        "직무와 능력단위 찾기는 ncs_search를 쓰세요."
+    ),
+    "meta_tool_recursion_blocked": "이 도구는 ncs_execute_tool로 부르지 않고 직접 호출합니다.",
+    "invalid_training_limit": "training_limit에는 1부터 5까지의 정수를 넣으세요.",
+}
 
 
 def _render_tool_response_markdown(
@@ -1295,6 +1996,8 @@ def _render_tool_body_markdown(
     *,
     renderer: str | None = None,
 ) -> str | None:
+    if renderer == "recommend_training_for_task" and result.get("needs_clarification"):
+        return _render_recommend_training_markdown(result)
     existing = _content_text_from_payload(result)
     if existing:
         return _append_markdown_footer([existing], result.get("audit"))
@@ -1302,8 +2005,9 @@ def _render_tool_body_markdown(
         error = result.get("error")
         if isinstance(error, dict):
             lines = [f"오류 코드: `{error.get('code')}`"]
-            if error.get("message"):
-                lines.append(_clean_markdown_text(error.get("message")))
+            message = error.get("message") or _ERROR_GUIDES.get(str(error.get("code")))
+            if message:
+                lines.append(_clean_markdown_text(message))
             return _append_markdown_footer(lines, result.get("audit"))
         return None
     render_func = _PUBLIC_MARKDOWN_RENDERERS.get(renderer or "")
@@ -1322,6 +2026,7 @@ def tool_response(
     ok: bool | None = None,
     include_data_alias: bool = True,
     renderer: str | None = None,
+    render_source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Add the v1 MCP ok/data/error/audit envelope without removing legacy keys."""
     result = dict(payload)
@@ -1357,7 +2062,10 @@ def tool_response(
     )
     return RenderedToolPayload(
         result,
-        markdown=_render_tool_response_markdown(result, renderer=renderer),
+        markdown=_render_tool_response_markdown(
+            {**result, **(render_source or {})}, renderer=renderer
+        ),
+        render_source=render_source,
     )
 
 
@@ -1444,14 +2152,18 @@ def guard_public_tool(func):
         try:
             response = func(*args, **kwargs)
             if isinstance(response, dict):
+                render_source = getattr(response, _RENDER_SOURCE_ATTR, None)
                 arguments = signature.bind_partial(*args, **kwargs).arguments
                 next_actions = _public_next_actions(func.__name__, arguments, response)
                 if next_actions:
                     response = RenderedToolPayload({**response, "next_actions": next_actions})
+                # The meta tool hands back another tool's answer: show it as that tool does.
+                executed = arguments.get("tool_name") if func.__name__ == "ncs_execute_tool" else None
                 return tool_response(
                     response,
                     include_data_alias="data" in response,
-                    renderer=func.__name__,
+                    renderer=executed if executed in _PUBLIC_MARKDOWN_RENDERERS else func.__name__,
+                    render_source=render_source,
                 )
             return response
         except Exception:
@@ -1616,7 +2328,7 @@ def _project_public_unit_detail(
 
     projected = {**result, "elements": projected_elements}
     projected["detail_meta"] = {"projection": "compact", "truncated": False}
-    if len(json.dumps(projected, ensure_ascii=True)) <= max_chars:
+    if len(json.dumps(projected, ensure_ascii=False)) <= max_chars:
         return projected
 
     list_keys = ("training_courses", "qualification_links")
@@ -1685,7 +2397,7 @@ def _project_public_unit_detail(
         counts["elements"]["truncated"] = (
             counts["elements"]["returned_count"] < counts["elements"]["total_count"]
         )
-        if len(json.dumps(compact, ensure_ascii=True)) > max_chars:
+        if len(json.dumps(compact, ensure_ascii=False)) > max_chars:
             compact["elements"].pop()
             counts["elements"]["returned_count"] -= 1
             counts["elements"]["truncated"] = True
@@ -1725,7 +2437,7 @@ def _project_public_unit_detail(
             counts[count_key]["truncated"] = (
                 counts[count_key]["returned_count"] < counts[count_key]["total_count"]
             )
-            if len(json.dumps(compact, ensure_ascii=True)) > max_chars:
+            if len(json.dumps(compact, ensure_ascii=False)) > max_chars:
                 target.pop()
                 counts[count_key]["returned_count"] -= 1
                 counts[count_key]["truncated"] = True
@@ -1764,6 +2476,15 @@ _NCS_SCOPE_FILTER_FIELDS = (
 )
 
 
+_SEARCH_SCOPE_ALIASES = {
+    "all": "all", "전체": "all",
+    "unit": "unit", "능력단위": "unit",
+    "element": "element", "능력단위요소": "element",
+    "criteria": "criteria", "수행준거": "criteria",
+    "ksa": "ksa", "지식기술태도": "ksa",
+}
+
+
 def _effective_ncs_scope_filter(value: Any) -> dict[str, str]:
     """Keep only non-empty classification constraints understood by NCS search."""
     if not isinstance(value, dict):
@@ -1777,6 +2498,190 @@ def _effective_ncs_scope_filter(value: Any) -> dict[str, str]:
         if text:
             effective[field] = text
     return effective
+
+
+def _classification_filter_input(value: Any) -> tuple[Any, str | None]:
+    """Read the spellings people use: 2, "2", the cumulative middle code "0202", 경영회계사무.
+
+    Returns the filter with official codes and names, or the reason it cannot be read.
+    """
+    if not isinstance(value, dict):
+        return value, None
+    cleaned = dict(value)
+    levels = ("major", "middle", "small", "sub")
+    for key, raw in value.items():
+        if isinstance(raw, (list, tuple, dict, bool)):
+            return value, f"classification_filter의 {key}에는 값을 하나만 넣으세요. 분류가 여러 개면 나눠서 찾으세요."
+    for depth, level in enumerate(levels, 1):
+        key = f"{level}_code"
+        raw = cleaned.get(key)
+        text = "" if raw is None else str(int(raw) if isinstance(raw, float) and raw.is_integer() else raw).strip()
+        if not text:
+            continue
+        if len(text) <= 2:
+            cleaned[key] = text.zfill(2)
+            continue
+        code = re.sub(r"[\s.\-]", "", text) if re.fullmatch(r"\d\d(?:[\s.\-]?\d\d)+", text) else ""
+        if len(code) != 2 * depth:
+            return value, (
+                f"{key}에 넣을 수 없는 값입니다: {_echo_input(str(raw))}. 단계마다 두 자리씩 넣으세요. "
+                '예: {"major_code": "02", "middle_code": "02"}'
+            )
+        for index, upper in enumerate(levels[:depth]):
+            part = code[2 * index: 2 * index + 2]
+            given = cleaned.get(f"{upper}_code")
+            if upper != level and given not in (None, "", part):
+                return value, f"{key} {code}와 {upper}_code {_echo_input(str(given))}가 서로 맞지 않습니다."
+            cleaned[f"{upper}_code"] = part
+    # Only a name typed as one word needs the official spelling; the search ignores the marks in 경영·회계·사무.
+    names = [
+        key for key in cleaned
+        if key in _NCS_SCOPE_FILTER_FIELDS and key.endswith("_name") and re.fullmatch(r"\w+", str(cleaned[key] or ""))
+    ]
+    if names:
+        with open_db() as conn:
+            for key in names:
+                official = [
+                    str(row[0])
+                    for row in conn.execute(f"SELECT DISTINCT {key} FROM classifications")
+                    if re.sub(r"\W", "", str(row[0] or "")) == cleaned[key]
+                ]
+                if len(official) == 1:
+                    cleaned[key] = official[0]
+    return cleaned, None
+
+
+_CLASSIFICATION_LEVELS = (("major", "대분류"), ("middle", "중분류"), ("small", "소분류"), ("sub", "세분류"))
+_CLASSIFICATION_LISTING_WORD_RE = re.compile(
+    r"(?:NCS|국가직무능력표준|직무|능력단위|전체|모든|전부|목록|아래|하위|안|속)(?:의|에|에는|를|을|은|는|이|가)?"
+    r"|(?:직무)?(?:대|중|소|세)?분류(?:체계|표|코드|목록)?(?:의|에|에는|를|을|은|는|이|가|별)?",
+    re.IGNORECASE,
+)
+
+
+def _classification_listing_request(query: Any) -> dict[str, str] | None:
+    """The filter behind 'NCS 분류체계 보여줘' ({}) and '대분류 경영회계사무 아래 뭐가 있어?'; None for a search."""
+    text = " ".join(str(query or "").split())
+    named_ncs = re.search(r"^(?:NCS|국가직무능력표준)(?![0-9A-Za-z])", text, re.IGNORECASE)
+    if len(text) > 60 or not (named_ncs or "분류" in text):
+        return None
+    if not named_ncs and re.search(r"직무\s?분류", text):
+        # 직무분류체계 is also what 직무분석 units are about.
+        return None
+    words = [word for word in (part.strip("?!.,~") for part in text.split()) if word]
+    named = [
+        word for word in words
+        if not REQUEST_PREDICATE_RE.fullmatch(word) and not _CLASSIFICATION_LISTING_WORD_RE.fullmatch(word)
+    ]
+    if not named:
+        return {}
+    depth = next(
+        (depth for depth, (_, label) in enumerate(_CLASSIFICATION_LEVELS, 1) if any(word.startswith(label) for word in words)),
+        0,
+    )
+    if not depth:
+        return None
+    codes = [f"{level}_code" for level, _ in _CLASSIFICATION_LEVELS[:depth]]
+    name = re.sub(r"\W", "", "".join(named)).casefold()
+    with open_db() as conn:
+        found = [
+            row for row in conn.execute(
+                f"SELECT DISTINCT {', '.join(codes)}, {_CLASSIFICATION_LEVELS[depth - 1][0]}_name AS name FROM classifications"
+            )
+            if re.sub(r"\W", "", str(row["name"] or "")).casefold() == name
+        ]
+    return {code: str(found[0][code]) for code in codes} if len(found) == 1 else None
+
+
+def _classification_divisions(conn: sqlite3.Connection, classification_filter: Any) -> dict[str, Any] | None:
+    """What to choose next when a classification list is too long: the 24 대분류, or the 중분류 of one."""
+    wanted = _effective_ncs_scope_filter(classification_filter)
+    chosen = next(
+        (
+            (level, label) for level, label in _CLASSIFICATION_LEVELS
+            if not (wanted.get(f"{level}_code") or wanted.get(f"{level}_name"))
+        ),
+        None,
+    )
+    if chosen is None:
+        return None
+    level, label = chosen
+    clauses: list[str] = []
+    params: list[Any] = []
+    for field, value in wanted.items():
+        (exact_filter if field.endswith("_code") else like_filter)(clauses, params, field, value)
+    rows = conn.execute(
+        f"SELECT DISTINCT {level}_code AS code, {level}_name AS name FROM classifications "
+        f"{'WHERE ' + ' AND '.join(clauses) if clauses else ''} ORDER BY 1, 2",
+        params,
+    ).fetchall()
+    return {"level": level, "label": label, "items": [{"code": row["code"], "name": row["name"]} for row in rows]}
+
+
+def _loose_code_note(classification_filter: Any) -> str | None:
+    """A 중분류 number without its 대분류 matches the same number everywhere."""
+    wanted = _effective_ncs_scope_filter(classification_filter)
+    for (upper, upper_label), (level, label) in zip(_CLASSIFICATION_LEVELS, _CLASSIFICATION_LEVELS[1:]):
+        code = wanted.get(f"{level}_code")
+        if code and not (wanted.get(f"{upper}_code") or wanted.get(f"{upper}_name")):
+            return (
+                f"{upper}_code 없이 {level}_code만 넣어, 번호가 {_echo_input(code)}인 {label}를 여러 {upper_label}에서 "
+                f"모두 찾았습니다. 한 곳만 보려면 {upper}_code도 함께 넣으세요."
+            )
+    return None
+
+
+def _unresolved_scope_text(job_scope: Any, search_context: dict[str, Any], *, from_question: bool = False) -> str:
+    candidates = [
+        f"{candidate.get('path_label')}"
+        f"({'-'.join(str(candidate[f'{level}_code']) for level, _ in _CLASSIFICATION_LEVELS if candidate.get(f'{level}_code'))})"
+        for candidate in search_context.get("alternative_candidates") or []
+        if isinstance(candidate, dict)
+    ]
+    similar = f"비슷한 분류: {'; '.join(candidates)}. " if candidates else ""
+    if from_question:  # 시설관리 직무에 필요한 역량: the question names the job, nobody typed a job_scope
+        return (
+            f"'{_echo_input(job_scope)}'에 맞는 NCS 분류를 하나로 정하지 못했습니다. {similar}"
+            "업무 이름으로 능력단위를 찾아 맞는 것을 고르거나, 분류를 알면 classification_filter에 코드를 넣으세요."
+        )
+    return (
+        f"job_scope '{_echo_input(job_scope)}'에 맞는 NCS 분류를 하나로 정하지 못해 찾지 않았습니다. "
+        + similar
+        + "분류를 알면 classification_filter에 코드를 넣고, 모르면 job_scope를 빼고 업무 이름을 query에 넣어 찾으세요."
+    )
+
+
+def _classification_units(conn: sqlite3.Connection, classification: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every unit of one 세분류: the list a job description starts from."""
+    return rows_to_dicts(
+        conn.execute(
+            f"""
+            SELECT cu.unit_code, cu.unit_name_raw AS unit_name, cu.unit_level_raw AS unit_level
+            FROM competency_units cu
+            {unit_classification_join(conn)}
+            WHERE c.classification_id = ?
+            ORDER BY cu.unit_code
+            """,
+            (classification["classification_id"],),
+        ).fetchall()
+    )
+
+
+def _unknown_classification_text(classification_filter: dict[str, Any] | None) -> str | None:
+    """An empty result inside a classification that does not exist says nothing about the query."""
+    wanted = _effective_ncs_scope_filter(classification_filter)
+    if not wanted:
+        return None
+    with open_db() as conn:
+        for row in conn.execute(f"SELECT DISTINCT {', '.join(wanted)} FROM classifications"):
+            if all(
+                str(value or "").strip().casefold() == wanted[key].casefold()
+                if key.endswith("_code")
+                else _ncs_search_boundary_match(value, wanted[key])
+                for key, value in zip(wanted, row)
+            ):
+                return None
+    return "없는 분류입니다: " + _echo_input(", ".join(f"{key}={value}" for key, value in wanted.items()))
 
 
 def _direct_job_scope_filter(search_context: dict[str, Any]) -> dict[str, str] | None:
@@ -2120,25 +3025,66 @@ def sqf_gap_report_prompt(
 @mcp.tool(structured_output=False)
 @guard_public_tool
 def ncs_search(
-    query: str = "",
-    scope: str = "all",
-    limit: int = 20,
-    offset: int = 0,
-    classification_filter: dict[str, Any] | None = None,
-    context_text: Annotated[str | None, Field(max_length=500)] = None,
-    job_scope: Annotated[str | None, Field(max_length=100)] = None,
+    query: Annotated[str, Field(description="업무 이름이나 하는 일. 예: 급여, 시설 점검. 비우면 분류 목록")] = "",
+    scope: Annotated[str, Field(description="unit(능력단위), element(요소), criteria(수행준거), ksa(지식·기술·태도), all")] = "all",
+    limit: Annotated[int, Field(description="받을 개수")] = 20,
+    offset: Annotated[int, Field(description="건너뛸 개수. 다음 쪽을 볼 때")] = 0,
+    classification_filter: Annotated[dict[str, Any] | None, Field(
+        description='이 분류 안에서만 찾기. 번호를 모르면 이름으로. 예: {"major_name": "정보통신"}, {"major_code": "02", "middle_code": "02"}'
+    )] = None,
+    context_text: Annotated[str | None, Field(max_length=500, description="부서나 상황 설명. 분류를 고를 때만 참고")] = None,
+    job_scope: Annotated[str | None, Field(
+        max_length=100, description="공식 분류나 능력단위 이름과 같은 직무 이름. 모르면 비우기"
+    )] = None,
 ) -> dict[str, Any]:
-    """Search source-backed NCS evidence within hard classification boundaries.
+    """업무에 맞는 NCS 능력단위와 코드를 찾습니다. 직무기술서, 채용, 업무 정리의 첫 조회입니다. Search NCS units.
 
-    For explicit job scope, execute the classification_filter returned by
-    ncs_discover_tools. Never reinterpret a result outside its returned classification
-    path. A filtered NOT_FOUND is not evidence for any downstream NCS-backed claim.
+    업무가 여럿이면 하나씩 나눠 부르고, 찾은 코드는 ncs_unit_detail로 엽니다.
+    "대분류 02 안에서만"처럼 범위를 정한 요청은 classification_filter에 넣습니다.
+    결과의 뜻은 함께 나온 분류경로 안에서만 씁니다. 분류 안에서 결과가 없는 것은 근거가 되지 않습니다.
     """
-    normalized_scope = scope if scope in {"unit", "element", "criteria", "ksa", "all"} else "all"
+    scope_text = str(scope or "all").strip()
+    normalized_scope = _SEARCH_SCOPE_ALIASES.get(scope_text.lower())
+    if normalized_scope is None:
+        return error_response(
+            "invalid_tool_parameters",
+            tool_name="ncs_search",
+            message=f"scope에 넣을 수 없는 값입니다: {_echo_input(scope_text)}. 쓸 수 있는 값: all, unit, element, criteria, ksa",
+            allowed=["all", "unit", "element", "criteria", "ksa"],
+        )
+    unknown_filters = sorted(
+        str(key) for key in (classification_filter or {}) if key not in _NCS_SCOPE_FILTER_FIELDS
+    )
+    if unknown_filters:
+        # Dropping an unknown key would search every major while looking filtered.
+        return error_response(
+            "invalid_tool_parameters",
+            tool_name="ncs_search",
+            message=(
+                f"classification_filter에 없는 항목입니다: {_echo_input(', '.join(unknown_filters))}. "
+                f"쓸 수 있는 항목: {', '.join(_NCS_SCOPE_FILTER_FIELDS)}"
+            ),
+            allowed=list(_NCS_SCOPE_FILTER_FIELDS),
+        )
+    classification_filter, filter_problem = _classification_filter_input(classification_filter)
+    if filter_problem:
+        return error_response("invalid_tool_parameters", tool_name="ncs_search", message=filter_problem)
     normalized_context, normalized_job_scope = normalize_search_context_inputs(
         context_text=context_text,
         job_scope=job_scope,
     )
+    if (
+        query and normalized_scope in ("all", "unit")
+        and not normalized_job_scope and not _effective_ncs_scope_filter(classification_filter)
+    ):
+        listing = _classification_listing_request(query)
+        if listing is not None:
+            query, classification_filter = "", listing
+    if query and normalized_scope in ("all", "unit") and not normalized_job_scope and asks_without_a_job(_NCS_SEARCH_SET_ASIDE.sub("", query)):
+        if not _effective_ncs_scope_filter(classification_filter):
+            return _no_job_response(query)
+        query = ""  # the classification is the job: list its units
+    filter_note = _loose_code_note(classification_filter)
     inferred_query_job_scope = False
     original_query = query
     if query and not normalized_job_scope:
@@ -2206,24 +3152,16 @@ def ncs_search(
                 normalized_job_scope = None
                 job_scope = None
                 classification_filter = supplied_filter or None
-            elif direct_context.get("needs_context"):
-                return error_response(
-                    "route_context_required",
-                    message=(
-                        "The explicit job scope is unresolved, ambiguous, or conflicts "
-                        "with the caller filter. Clarify the scope before searching."
-                    ),
-                    search_context=direct_context,
-                )
             else:
-                return error_response(
+                refusal = error_response(
                     "route_context_required",
-                    message=(
-                        "The explicit job scope could not be safely bound to one "
-                        "exact NCS classification. Clarify the scope before searching."
+                    message=_unresolved_scope_text(
+                        normalized_job_scope, direct_context, from_question=inferred_query_job_scope
                     ),
                     search_context=direct_context,
                 )
+                refusal["error"]["job_name"] = normalized_job_scope
+                return refusal
         else:
             classification_filter = _merge_ncs_scope_filters(
                 promoted_filter,
@@ -2247,7 +3185,10 @@ def ncs_search(
         result = list_classifications(limit=limit, **filter_kwargs)
         rows = result.get("classifications", [])
         if not rows:
-            response = not_found_response("NCS 분류 목록을 찾을 수 없습니다.")
+            unknown_classification = _unknown_classification_text(classification_filter)
+            response = not_found_response(unknown_classification or "NCS 분류 목록을 찾을 수 없습니다.")
+            if unknown_classification:
+                response["error"]["unknown_classification"] = True
             with open_db() as conn:
                 response["search_context"] = resolve_ncs_search_context(
                     conn,
@@ -2270,11 +3211,20 @@ def ncs_search(
                 job_scope=job_scope,
                 classification_filter=classification_filter,
             )
+            units = _classification_units(conn, rows[0]) if result.get("total_count") == 1 else []
+            divisions = (
+                _classification_divisions(conn, classification_filter)
+                if int(result.get("total_count") or 0) > len(rows) else None
+            )
         return tool_response(
             {
                 "query": query,
                 "scope": "classification",
                 "classifications": rows,
+                "total_count": result.get("total_count", len(rows)),
+                **({"units": units} if units else {}),
+                **({"divisions": divisions} if divisions else {}),
+                **({"filter_note": filter_note} if filter_note else {}),
                 "search_context": search_context,
             },
             audit={
@@ -2325,6 +3275,17 @@ def ncs_search(
                 ),
             )
             search_context["policy"] = policy
+    if scope_text.lower() != normalized_scope:
+        result["scope_note"] = (
+            f"scope `{_echo_input(scope_text)}`은(는) `{normalized_scope}`(으)로 찾았습니다. "
+            "쓸 수 있는 값: all, unit, element, criteria, ksa"
+        )
+    if filter_note:
+        result["filter_note"] = filter_note
+    partial = partial_unit_matches(result, classification_filter) if normalized_scope in ("all", "unit") else []
+    if partial:
+        fields = ("type", "id", "text", "unit_level", "path", "matched_tokens", "task_evidence_words")
+        result["partial_unit_matches"] = [{key: row[key] for key in fields if row.get(key)} for row in partial]
     rows = result.get("results", [])
     invariant = result.get("classification_scope_invariant")
     if isinstance(invariant, dict) and invariant.get("ok") is False:
@@ -2334,7 +3295,17 @@ def ncs_search(
             scope_containment=invariant,
         )
     if not rows:
-        response = not_found_response(f"NCS 검색 결과가 없습니다: {query}")
+        resolved = (result.get("search_context") or {}).get("status") == "resolved"
+        unknown_classification = None if resolved else _unknown_classification_text(classification_filter)
+        response = not_found_response(
+            unknown_classification or f"NCS 검색 결과가 없습니다: {_echo_input(query)}"
+        )
+        if unknown_classification:
+            response["error"]["unknown_classification"] = True
+        elif not classification_filter and _UNIT_CODE_RE.match(str(query).strip()):
+            response["error"].update(_unit_code_hint(query), unknown_unit_code=True)
+        elif shorter := shorter_query(query, classification_filter):
+            response["error"]["shorter_query"] = shorter
         response["search_context"] = result.get("search_context")
         return _annotate_filtered_ncs_no_evidence(
             response, classification_filter, source_result=result
@@ -2366,19 +3337,124 @@ def ncs_search(
     )
 
 
+_UNIT_CODE_RE = re.compile(r"^(\d{10})(?:_[0-9A-Za-z]+)?$")
+
+
+def _resolve_unit_code_input(unit_code: Any) -> tuple[str, list[str]]:
+    """Return the stored code for a user-typed one, plus same-number versions.
+
+    A bare 10-digit code resolves only when exactly one version exists. A code
+    that names another version is never swapped silently; its stored versions are
+    returned as candidates instead.
+    """
+    text = unicodedata.normalize("NFKC", str(unit_code or "")).strip()
+    with open_db() as conn:
+        if conn.execute(
+            "SELECT 1 FROM competency_units WHERE unit_code = ?", (text,)
+        ).fetchone():
+            return text, []
+        match = _UNIT_CODE_RE.match(text)
+        if not match:
+            return text, []
+        base = match.group(1)
+        versions = [
+            str(row["unit_code"])
+            for row in conn.execute(
+                "SELECT unit_code FROM competency_units "
+                "WHERE unit_code >= ? AND unit_code < ? ORDER BY unit_code",
+                (f"{base}_", f"{base}`"),
+            )
+        ]
+    if text == base and len(versions) == 1:
+        return versions[0], []
+    return text, versions
+
+
+def _unit_code_hint(unit_code: Any) -> dict[str, Any]:
+    """What a code without a result does name: a served unit, its stored versions, or its 세분류."""
+    code, versions = _resolve_unit_code_input(unit_code)
+    if versions:
+        return {"unit_code_candidates": versions}
+    levels = re.match(r"(\d\d)(\d\d)(\d\d)(\d\d)(?=\d\d(?!\d)|\D|$)", code)
+    if not levels:
+        return {}
+    prefix = "".join(levels.groups())
+    with open_db() as conn:
+        units = f"SELECT c.sub_name FROM competency_units cu {unit_classification_join(conn)} WHERE "
+        if conn.execute(units + "cu.unit_code = ?", (code,)).fetchone():
+            return {"registered_unit_code": code}
+        row = conn.execute(units + "cu.unit_code >= ? AND cu.unit_code < ? LIMIT 1", (prefix, f"{prefix}:")).fetchone()
+    if row is None:
+        return {}
+    codes = dict(zip(("major_code", "middle_code", "small_code", "sub_code"), levels.groups()))
+    return {"unit_classification": {"name": str(row[0]), "codes": codes}}
+
+
+def _unit_not_found_response(unit_code: Any, versions: list[str]) -> dict[str, Any]:
+    text = _echo_input(unit_code)
+    classification = None if versions else _unit_code_hint(unit_code).get("unit_classification")
+    if versions:
+        message = (
+            f"NCS 능력단위를 찾을 수 없습니다: {text}. "
+            f"같은 번호로 등록된 코드: {', '.join(versions)}"
+        )
+    elif not text:
+        message = "능력단위코드가 비어 있습니다. ncs_search로 능력단위를 찾아 코드를 넣으세요."
+    elif classification and re.fullmatch(r"\d{8}", text):
+        message = f"{text}은(는) 세분류 '{classification['name']}'의 코드입니다. 이 세분류의 능력단위에서 하나를 고르세요."
+    elif classification:
+        message = (
+            f"NCS 능력단위를 찾을 수 없습니다: {text}. "
+            f"세분류 '{classification['name']}'에 이 번호의 능력단위가 없습니다."
+        )
+    else:
+        message = (
+            f"NCS 능력단위를 찾을 수 없습니다: {text}. "
+            "능력단위 이름이나 업무 표현은 ncs_search로 먼저 찾아 코드를 확인하세요."
+        )
+    response = not_found_response(message)
+    response["error"]["unit_code_candidates"] = versions
+    if classification:
+        response["error"]["unit_classification"] = classification
+    return response
+
+
 @mcp.tool(structured_output=False)
 @guard_public_tool
 def ncs_unit_detail(
-    unit_code: str,
-    include: list[str] | None = None,
-    text_version: str = "raw",
+    unit_code: Annotated[str, Field(description="능력단위코드. 예: 0202020103_23v4 또는 0202020103")],
+    include: Annotated[list[str] | None, Field(description='예: ["criteria"]. 비우면 요소, 수행준거, KSA')] = None,
+    text_version: Annotated[str, Field(description="raw(원문), refined(다듬은 글), both")] = "raw",
 ) -> dict[str, Any]:
-    """능력단위의 수행준거·KSA·훈련·자격 근거를 조회합니다. Return one NCS unit in detail."""
+    """능력단위 하나의 수행준거·KSA·훈련·자격 근거를 조회합니다. Return one NCS unit in detail.
+
+    include: elements, criteria, ksa, training, qualification 중 골라 넣습니다.
+    수행준거 전체는 include=["criteria"], KSA 전체는 include=["ksa"]로 받습니다.
+    """
     include_set = set(include or ["elements", "criteria", "ksa"])
+    unknown_includes = sorted(include_set - set(PUBLIC_UNIT_DETAIL_INCLUDES))
+    if unknown_includes:
+        return error_response(
+            "invalid_tool_parameters",
+            tool_name="ncs_unit_detail",
+            message=(
+                f"include에 넣을 수 없는 값입니다: {_echo_input(', '.join(map(str, unknown_includes)))}. "
+                f"쓸 수 있는 값: {', '.join(PUBLIC_UNIT_DETAIL_INCLUDES)}"
+            ),
+            allowed=list(PUBLIC_UNIT_DETAIL_INCLUDES),
+        )
+    requested_unit_code = unit_code
+    unit_code, versions = _resolve_unit_code_input(unit_code)
     result = get_unit_structure(unit_code, text_version=text_version)
     if has_not_found_error(result):
-        return not_found_response(f"NCS 능력단위를 찾을 수 없습니다: {unit_code}")
-    if "elements" not in include_set:
+        return _unit_not_found_response(requested_unit_code, versions)
+    if unit_code != str(requested_unit_code).strip():
+        result["query_resolution"] = {
+            "input_unit_code": str(requested_unit_code).strip(),
+            "resolved_unit_code": unit_code,
+        }
+    # criteria and ksa live under elements, so asking for either keeps the elements.
+    if not include_set & {"elements", "criteria", "ksa"}:
         result.pop("elements", None)
     elif result.get("elements"):
         for element in result["elements"]:
@@ -2395,13 +3471,18 @@ def ncs_unit_detail(
                 compact=True,
             )
         if "qualification" in include_set:
-            qualification_links = qualification_search_links(conn, unit_code=unit_code, limit=5)
+            qualification_links = qualification_search_links(
+                conn, unit_code=unit_code, limit=PUBLIC_UNIT_QUALIFICATION_ROWS + 1
+            )
+            more_qualifications = len(qualification_links) > PUBLIC_UNIT_QUALIFICATION_ROWS
+            qualification_links = qualification_links[:PUBLIC_UNIT_QUALIFICATION_ROWS]
             qualification_fields = (
                 "unit_code",
                 "jm_cd",
                 "jm_nm",
                 "exam_insti_nm",
                 "compe_unit_name",
+                "organ_std_ver_cd",
                 "ablt_unit_typ_cd",
                 "ablt_unit_typ_nm",
                 "min_edu_trng_tm",
@@ -2412,9 +3493,15 @@ def ncs_unit_detail(
                 {field: row.get(field) for field in qualification_fields}
                 for row in qualification_links
             ]
+    render_source = {
+        **result,
+        "more_qualifications": "qualification" in include_set and more_qualifications,
+        "evidence_focus": "elements" not in include_set and not {"criteria", "ksa"} <= include_set,
+    }
     result = _project_public_unit_detail(result)
     return tool_response(
         result,
+        render_source=render_source,
         audit={
             "data_sources": [
                 "competency_units",
@@ -2430,84 +3517,276 @@ def ncs_unit_detail(
     )
 
 
-@mcp.tool(structured_output=False)
-@guard_public_tool
-def ncs_training(
-    query: str | None = None,
-    training_course_id: int | None = None,
-    limit: int = 20,
-    link_limit: int = DEFAULT_COURSE_LINK_LIMIT,
-) -> dict[str, Any]:
-    """NCS 훈련과정을 검색하거나 과정 ID로 상세 근거를 조회합니다. Search NCS training courses."""
-    if training_course_id is not None:
-        result = get_training_course(training_course_id, link_limit=link_limit)
-        if has_not_found_error(result):
-            return not_found_response(f"훈련과정을 찾을 수 없습니다: {training_course_id}")
-        return result
-    result = search_training_courses(query=query, limit=limit, link_limit=link_limit)
-    rows = result.get("training_courses") or result.get("data", {}).get("training_courses", [])
-    if not rows:
-        return not_found_response(f"훈련과정 검색 결과가 없습니다: {query or ''}".strip())
+def _training_subject(conn: Any, query: Any) -> str:
+    """'신입 인사 담당자가 들을 교육과정 추천해줘' -> '인사'"""
+    text = _clean_markdown_text(query)
+    if len(text) > 300:
+        return text
+    text = re.sub(r"^(?:신입|초보)\s+", "", without_requester(text))
+    return job_of_department(conn, requested_subject(conn, text, also=TRAINING_REQUEST_WORD_RE))
+
+
+def _training_courses_for_job(query: str, *, limit: int, link_limit: int) -> dict[str, Any] | None:
+    """Courses for a phrase no course is named after: 채용 교육, 면접관 교육."""
+    with open_db() as conn:
+        subject = _training_subject(conn, query)
+    if subject != _clean_markdown_text(query):
+        result = search_training_courses(query=subject, limit=limit, link_limit=link_limit)
+        if result.get("training_courses"):
+            result["query_resolution"] = {"input_query": query, "resolved_query": subject}
+            return result
+    units = search_ncs(query=subject, scope="unit", limit=20).get("results", [])
+    codes = [str(row["id"]) for row in units if row.get("type") == "unit"]
+    if not codes:
+        return None
+    result = search_training_courses(unit_codes=codes, limit=limit, link_limit=link_limit)
+    if not result.get("training_courses"):
+        return None
+    result["query"] = query
+    result["query_resolution"] = {"input_query": query, "resolved_query": subject, "method": "units_found_by_search"}
     return result
 
 
 @mcp.tool(structured_output=False)
 @guard_public_tool
-def ncs_analysis(
-    mode: str,
-    query: str | None = None,
-    unit_code: str | None = None,
-    concept_type: str | None = None,
-    limit: int = 20,
-    internal_role_id: str | None = None,
-    summary: bool = True,
-    entity_kind: str = "performance_criterion",
-    top_k: int = 5,
-    include_training: bool = False,
-    training_limit: int = 3,
+def ncs_training(
+    query: Annotated[str | None, Field(description="과정 이름에 들어 있는 말")] = None,
+    training_course_id: Annotated[int | None, Field(description="과정 ID. 넣으면 그 과정 하나만")] = None,
+    limit: Annotated[int, Field(description="받을 개수")] = 20,
+    link_limit: Annotated[int, Field(description="과정마다 보일 능력단위 수")] = DEFAULT_COURSE_LINK_LIMIT,
 ) -> dict[str, Any]:
-    """경력·자격·온톨로지와 선택적 Gold 직무/시맨틱 맥락을 조회합니다."""
+    """과정 이름으로 NCS 훈련과정을 찾거나 과정 ID로 상세를 조회합니다. Search NCS training courses.
+
+    업무에 맞는 교육을 골라 달라는 요청에는 recommend_training_for_task를 씁니다.
+    """
+    if training_course_id is not None:
+        result = get_training_course(training_course_id, link_limit=link_limit)
+        if has_not_found_error(result):
+            return not_found_response(f"훈련과정을 찾을 수 없습니다: {training_course_id}. 과정ID는 ncs_training(query=과정명)으로 찾으세요.")
+        return result
+    result = search_training_courses(query=query, limit=limit, link_limit=link_limit)
+    rows = result.get("training_courses") or result.get("data", {}).get("training_courses", [])
+    if not rows and query:
+        found = _training_courses_for_job(query, limit=limit, link_limit=link_limit)
+        if found:
+            return found
+    if not rows:
+        return not_found_response(f"훈련과정 검색 결과가 없습니다: {_echo_input(query)}".strip())
+    return result
+
+
+_ANALYSIS_MODE_LABELS = {
+    "career_path": "경력개발경로",
+    "qualification": "자격",
+    "job_base": "직업기초능력",
+    "ontology": "온톨로지 개념",
+}
+_ANALYSIS_MODE_TABLES = {
+    "career_path": ("ncs_career_paths",),
+    "qualification": ("ncs_unit_qualification_links", "ncs_qualification_items"),
+    "job_base": ("ncs_unit_job_base_links", "ncs_job_base_competencies"),
+    "ontology": ("ontology_concepts",),
+}
+
+
+def _analysis_data_missing(mode: Any) -> bool:
+    """This database holds no row of the kind at all, so no other question will find one."""
+    tables = _ANALYSIS_MODE_TABLES.get(mode, ())
+    with open_db() as conn:
+        for table in tables:
+            try:
+                if conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                    return False
+            except sqlite3.OperationalError:  # A compact database may leave the table out.
+                continue
+    return bool(tables)
+
+
+_ANALYSIS_MODE_ALIASES = {
+    "경력개발경로": "career_path",
+    "경력경로": "career_path",
+    "자격": "qualification",
+    "자격증": "qualification",
+    "직업기초능력": "job_base",
+    "온톨로지": "ontology",
+    "개념": "ontology",
+}
+_UNIT_ANALYSIS_MODES = {
+    "career_path": "career_paths",
+    "qualification": "qualification_links",
+    "job_base": "job_base_links",
+}
+_ANALYSIS_REQUEST_WORD_RE = re.compile(
+    r"(?:(?:과정평가형|국가기술)?자격(?:증|정보)?|과정평가형|직업기초능력|경력개발경로|경력경로|연계|정보)(?:을|를|은|는|이|가|의)?"
+    r"|(?:조회|검색|확인)(?:하기)?|알려|보여|찾아"
+    r"|(?:뭐|무엇|뭘|어떤)(?:가|이|을|를)?|좋(?:아|을까|은지|나)요?|필수|필요|필요한|요구되는|유리한|좋은|맞는|관련|(?:따|취득해|있어)야|(?:따|있으|취득하)면|딸|취득할"
+)
+
+
+def _analysis_subjects(query: Any) -> list[str]:
+    """Drop request words from the end one at a time, longest name first.
+
+    '정보처리기사 자격 조회' -> ['정보처리기사 자격', '정보처리기사']
+    """
+    text = without_requester(_clean_markdown_text(query))
+    subjects = request_subjects(text, also=_ANALYSIS_REQUEST_WORD_RE)
+    # 인력채용의 직업기초능력
+    owner = re.sub(r"(?<=[가-힣]{2})의$", "", subjects[-1] if subjects else text)
+    return subjects if owner in (*subjects, text) else [*subjects, owner]
+
+
+def _run_unit_analysis(
+    mode: str, *, query: str | None, unit_code: str | None, limit: int
+) -> tuple[dict[str, Any], list[Any]]:
     if mode == "career_path":
         result = search_career_paths(query=query, unit_code=unit_code, limit=limit)
-        items = result.get("career_paths") or result.get("data", {}).get("career_paths", [])
     elif mode == "qualification":
-        result = search_qualification_items(
-            unit_code=unit_code,
-            qualification_name=query,
-            limit=limit,
-        )
-        items = result.get("qualification_links") or result.get("data", {}).get("qualification_links", [])
+        result = search_qualification_items(unit_code=unit_code, qualification_name=query, limit=limit)
     elif mode == "job_base":
-        result = search_job_base_competencies(
-            unit_code=unit_code,
-            competency_name=query,
-            limit=limit,
+        result = search_job_base_competencies(unit_code=unit_code, competency_name=query, limit=limit)
+    else:
+        return {}, []
+    key = _UNIT_ANALYSIS_MODES[mode]
+    return result, result.get(key) or result.get("data", {}).get(key, [])
+
+
+def _names_split_the_word(items: list[Any], word: str | None) -> bool:
+    """True when no qualification name has the word itself: 전산 is not in 설비보전산업기사, 회계 is in 전산회계운용사."""
+    word = _clean_markdown_text(word)
+    if not word or not re.fullmatch(r"[가-힣]{2,3}", word):
+        return False
+    names = {str(row.get("jm_nm") or "") for row in items if isinstance(row, dict)}
+    fronts = {re.search(r"[0-9A-Za-z가-힣]*$", name[: hit.start()]).group() for name in names for hit in re.finditer(word, name)}
+    if not fronts or "" in fronts:
+        return False
+    with open_db() as conn:
+        lexicon = _ncs_search_unit_lexicon(conn)
+    return not any(len(front) > 1 and lexicon.has_word(front) for front in fronts)
+
+
+def _retry_unit_analysis(
+    mode: str, *, query: str, unit_code: str | None, limit: int, fallback: dict[str, Any]
+) -> tuple[dict[str, Any], list[Any]]:
+    """Retry an empty lookup with the bare name, then with the unit it is about."""
+    subjects = _analysis_subjects(query)
+    subject = subjects[-1] if subjects else _clean_markdown_text(query)
+    for candidate in subjects:
+        result, items = _run_unit_analysis(mode, query=candidate, unit_code=unit_code, limit=limit)
+        if items and not (mode == "qualification" and _names_split_the_word(items, candidate)):
+            result["query_resolution"] = {
+                "input_query": query,
+                "resolved_query": candidate,
+                "method": "request_words_removed",
+            }
+            return result, items
+    if unit_code:
+        # The question often repeats the unit (인력채용 자격증); its code already answers it.
+        result, items = _run_unit_analysis(mode, query=None, unit_code=unit_code, limit=limit)
+        if items:
+            result["query_resolution"] = {"input_query": query, "method": "unit_code_only"}
+        return (result, items) if items else (fallback, [])
+    found = search_ncs(query=subject, scope="unit", limit=1)
+    match = next((row for row in found.get("results", []) if row.get("type") == "unit" and row.get("id")), None)
+    if match is None:
+        return fallback, []
+    name = str(match.get("text") or "")
+    # Only job_base always had this fallback; for the others a loosely related
+    # unit would answer a question nobody asked.
+    read_as = (found.get("unit_query_terms") or {}).get("terms") or []
+    path = match.get("path") if isinstance(match.get("path"), dict) else {}
+    about = {re.sub(r"\s+", "", word) for word in (subject, *(read_as if len(read_as) == 1 else ()))}  # 경비원 was read as 경비
+    named = [re.sub(r"\s+", "", str(text or "")) for text in (name, path.get("sub_name"))]
+    if mode != "job_base" and not any(word in text for word in about for text in named):
+        return fallback, []
+    result, items = _run_unit_analysis(mode, query=None, unit_code=str(match["id"]), limit=limit)
+    if items:
+        result["query_resolution"] = {
+            "input_query": query,
+            "resolved_unit_code": str(match["id"]),
+            "method": "ncs_unit_name_fallback",
+        }
+        if mode != "job_base":
+            result["query_resolution"]["resolved_unit_name"] = name
+    return result, items
+
+
+def _job_base_factors_for_unit(unit_code: str, *, competency_name: str | None = None) -> dict[str, list[str]]:
+    with open_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT c.competency_name, f.factor_name
+            FROM ncs_unit_job_base_links l
+            JOIN ncs_job_base_competencies c ON c.job_base_competency_id = l.job_base_competency_id
+            LEFT JOIN ncs_job_base_factors f ON f.job_base_factor_id = l.job_base_factor_id
+            WHERE l.unit_code = ? AND c.competency_name LIKE ?
+            ORDER BY c.competency_name, f.factor_name
+            """,
+            (unit_code, f"%{competency_name or ''}%"),
+        ).fetchall()
+    factors: dict[str, list[str]] = {}
+    for row in rows:
+        factors.setdefault(str(row["competency_name"]), []).extend(
+            [str(row["factor_name"])] if row["factor_name"] else []
         )
-        items = result.get("job_base_links") or result.get("data", {}).get("job_base_links", [])
-        if not items and query and not unit_code:
-            unit_matches = search_ncs(query=query, scope="unit", limit=1).get("results", [])
-            resolved_unit_code = next(
-                (
-                    str(row.get("id"))
-                    for row in unit_matches
-                    if row.get("type") == "unit" and row.get("id")
-                ),
-                None,
-            )
-            if resolved_unit_code:
-                result = search_job_base_competencies(
-                    unit_code=resolved_unit_code,
-                    limit=limit,
+    return factors
+
+
+@mcp.tool(structured_output=False)
+@guard_public_tool
+def ncs_analysis(
+    mode: Annotated[str, Field(description=(
+        "qualification(자격증), career_path(경력개발경로), job_base(직업기초능력), ontology(KSA 개념), "
+        "internal_role(사내 직무), semantic(업무 문장)"
+    ))],
+    query: Annotated[str | None, Field(description="업무 이름. 예: 급여")] = None,
+    unit_code: Annotated[str | None, Field(description="능력단위코드. query 대신")] = None,
+    concept_type: Annotated[str | None, Field(description="ontology: knowledge, skill, attitude")] = None,
+    limit: Annotated[int, Field(description="받을 개수")] = 20,
+    internal_role_id: Annotated[str | None, Field(description="internal_role: 사내 직무 ID")] = None,
+    summary: Annotated[bool, Field(description="internal_role: 요약만")] = True,
+    entity_kind: Annotated[str, Field(description="semantic: 찾을 자료 종류")] = "performance_criterion",
+    top_k: Annotated[int, Field(description="semantic: 후보 수")] = 5,
+    include_training: Annotated[bool, Field(description="internal_role: 교육도 함께")] = False,
+    training_limit: Annotated[int, Field(description="internal_role: 교육 수, 1~5")] = 3,
+) -> dict[str, Any]:
+    """업무나 능력단위에 이어진 자격증, 경력개발경로, 직업기초능력을 조회합니다. Qualifications, career paths, job-base.
+
+    분류 목록이나 능력단위 찾기는 ncs_search입니다.
+    """
+    mode_text = _echo_input(mode)
+    mode = _ANALYSIS_MODE_ALIASES.get(re.sub(r"\s+", "", str(mode or "")).lower(), mode)
+    requested_unit_code = unit_code
+    if unit_code is not None and mode in _UNIT_ANALYSIS_MODES:
+        unit_code, versions = _resolve_unit_code_input(unit_code)
+        if versions or not unit_code:
+            return _unit_not_found_response(requested_unit_code, versions)
+    if (
+        # 자격증 알려줘 and 직업기초능력 name no job; 경력 by itself may be the 경력지도 job.
+        mode in _UNIT_ANALYSIS_MODES and query and not unit_code and names_no_job(query, EVIDENCE_ANALYSIS)
+        and (" " in str(query).strip() or not names_no_job(query, STRUCTURE_SEARCH))
+    ):
+        return error_response("missing_task_locator", message=_JOB_NAME_MISSING)
+    result, items = _run_unit_analysis(mode, query=query, unit_code=unit_code, limit=limit)
+    if mode in _UNIT_ANALYSIS_MODES:
+        split = bool(query and items) and mode == "qualification" and _names_split_the_word(items, query)
+        if query and (not items or split):
+            retried, found = _retry_unit_analysis(mode, query=query, unit_code=unit_code, limit=limit, fallback=result)
+            result, items = (retried, found) if found else (result, items)
+            if split and not found:
+                # 계장 in 기계장치제어 is an accident and 유통 in 패션제품유통 is not: the reader has to look.
+                result["match_note"] = (
+                    f"자격명에 '{_echo_input(query)}'이(가) 다른 말의 일부로 들어 있을 수 있습니다. 찾는 자격이 맞는지 이름을 확인하세요."
                 )
-                items = result.get("job_base_links") or result.get("data", {}).get(
-                    "job_base_links", []
-                )
-                if items:
-                    result["query_resolution"] = {
-                        "input_query": query,
-                        "resolved_unit_code": resolved_unit_code,
-                        "method": "ncs_unit_name_fallback",
-                    }
+        if items:
+            codes = {str(row.get("unit_code")) for row in items if row.get("unit_code")}
+            if mode == "job_base" and len(codes) == 1 and (unit_code or result.get("query_resolution")):
+                resolution = result.get("query_resolution")
+                name = resolution.get("resolved_query") if isinstance(resolution, dict) else query if unit_code else None
+                result["competency_factors"] = _job_base_factors_for_unit(next(iter(codes)), competency_name=name)
+            if mode != "job_base" and len(items) >= clamp_limit(limit, default=20, maximum=200):
+                result["limit_note"] = f"limit {len(items)}건까지만 조회했습니다. 더 있을 수 있으니 limit을 늘리거나 이름을 좁히세요."
+            if mode_text != mode:
+                result["mode_note"] = f"`{mode_text}`은(는) `{mode}`(으)로 조회했습니다."
     elif mode == "ontology":
         result = search_ontology_concepts(
             query=query,
@@ -2608,7 +3887,12 @@ def ncs_analysis(
     else:
         return error_response(
             "unsupported_analysis_mode",
-            mode=mode,
+            mode=mode_text,
+            message=(
+                f"mode에 넣을 수 없는 값입니다: {mode_text or '(빈 값)'}. 쓸 수 있는 값: career_path(경력개발경로), "
+                "qualification(자격), job_base(직업기초능력), ontology(개념), internal_role(사내 직무), "
+                "semantic(업무 문장)"
+            ),
             allowed=[
                 "career_path",
                 "qualification",
@@ -2619,7 +3903,23 @@ def ncs_analysis(
             ],
         )
     if not items:
-        return not_found_response(f"{mode} 분석 결과가 없습니다.")
+        subject = _echo_input(requested_unit_code or query)
+        label = _ANALYSIS_MODE_LABELS.get(mode, mode)
+        missing = _analysis_data_missing(mode)
+        response = not_found_response(
+            f"이 서버의 DB에는 {label} 자료가 들어 있지 않습니다. 다른 말로 다시 찾아도 나오지 않으니 NCS 누리집(ncs.go.kr)에서 확인하세요."
+            if missing else
+            f"{label} 자료에서 찾지 못했습니다: {subject or '(조건 없음)'}. "
+            "이 서버에는 수집된 자료만 있어서, 결과가 없다고 해당 자료가 없다는 뜻은 아닙니다."
+        )
+        if missing:
+            response["error"]["data_missing"] = True
+        if unit_code and mode in _UNIT_ANALYSIS_MODES:
+            hint = _unit_code_hint(unit_code)
+            if "registered_unit_code" not in hint:
+                return _unit_not_found_response(requested_unit_code, [])
+            response["error"].update(hint)
+        return response
     # Preserve the established public envelope, including the legacy ``data``
     # alias.  ``structured_output=False`` removes FastMCP's wire-level
     # ``structuredContent`` duplicate without changing this tool's JSON shape.
@@ -2996,15 +4296,34 @@ def _route_with_execution_scope(
     return route
 
 
+def _available_route_alternative(query_route: dict[str, Any]) -> dict[str, Any] | None:
+    """A callable first step when the matching planner is disabled on this server."""
+    if query_route.get("available", True) or query_route.get("scenario") not in {
+        "education_system_design",
+        "training_transition",
+        "task_transition",
+    }:
+        return None
+    params = query_route.get("params") or {}
+    query = _clean_markdown_text(params.get("target_query") or params.get("query"))
+    return {"tool": "recommend_training_for_task", "arguments": {"query": query} if query else {}}
+
+
 @mcp.tool()
 @guard_public_tool
 def ncs_discover_tools(
-    intent: str = "",
-    classification_filter: dict[str, Any] | None = None,
-    context_text: Annotated[str | None, Field(max_length=500)] = None,
-    job_scope: Annotated[str | None, Field(max_length=100)] = None,
+    intent: Annotated[str, Field(description="사용자의 요청 그대로")] = "",
+    classification_filter: Annotated[dict[str, Any] | None, Field(description='예: {"major_code": "02"}')] = None,
+    context_text: Annotated[str | None, Field(max_length=500, description="부서나 상황 설명")] = None,
+    job_scope: Annotated[str | None, Field(max_length=100, description="공식 분류나 능력단위 이름과 같은 직무 이름")] = None,
 ) -> dict[str, Any]:
-    """명시 HR 문맥을 결속해 적절한 읽기 전용 도구와 호출 순서를 안내합니다."""
+    """어느 도구를 쓸지 정할 수 없을 때만 부릅니다. 요청에 맞는 도구, 인자, 호출 순서를 알려 줍니다.
+
+    능력단위 찾기, 교육 추천, 자격 조회처럼 할 일이 정해진 요청은 그 도구를 바로 부르세요.
+    """
+    classification_filter, filter_problem = _classification_filter_input(classification_filter)
+    if filter_problem:
+        return error_response("invalid_tool_parameters", tool_name="ncs_discover_tools", message=filter_problem)
     surface = current_mcp_tool_surface()
     query_route = _route_with_execution_scope(
         intent,
@@ -3033,17 +4352,19 @@ def ncs_discover_tools(
             "matched_categories": matches,
             "exposed_tool_count": len(surface["all_tools"]),
             "execution_note": (
-                "Use ncs_execute_tool for read-only user tools. Operator/review tools must be called directly."
+                "Run read-only tools with ncs_execute_tool; operator tools must be called directly."
             ),
             "hidden_operator_note": (
-                "Review/operator tools are hidden unless NCS_MCP_ENABLE_OPERATOR_TOOLS=1 is set before server start."
+                "Operator tools are hidden unless NCS_MCP_ENABLE_OPERATOR_TOOLS=1."
             ),
             "hidden_advanced_note": (
-                "Advanced ontology/education-integration/transition tools are hidden unless "
-                "NCS_MCP_ENABLE_ADVANCED_TOOLS=1 is set before server start."
+                "Advanced tools are hidden unless NCS_MCP_ENABLE_ADVANCED_TOOLS=1."
             ),
-            "hidden_legacy_note": "SQF and learning-module legacy tools are not part of the active recommendation path.",
+            "hidden_legacy_note": "SQF and learning-module tools are not used.",
         }
+    alternative = _available_route_alternative(query_route)
+    if alternative:
+        response_payload["available_alternative"] = alternative
     return tool_response(
         response_payload,
         audit={
@@ -3122,8 +4443,11 @@ def _route_execution_metadata(
 
 @mcp.tool()
 @guard_public_tool
-def ncs_execute_tool(tool_name: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-    """발견된 읽기 전용 HRMCP 도구를 실행합니다. Execute a discovered read-only tool."""
+def ncs_execute_tool(
+    tool_name: Annotated[str, Field(description="ncs_discover_tools가 알려 준 도구 이름")],
+    params: Annotated[dict[str, Any] | None, Field(description="그 도구의 인자")] = None,
+) -> dict[str, Any]:
+    """ncs_discover_tools가 알려 준 읽기 전용 도구를 이름으로 실행합니다. 목록에 있는 도구는 바로 부르세요."""
     if tool_name in {"ncs_discover_tools", "ncs_execute_tool"}:
         return error_response("meta_tool_recursion_blocked", tool_name=tool_name)
     advanced_enabled = bool(getattr(load_settings(), "advanced_tools_enabled", False))
@@ -3148,6 +4472,9 @@ def ncs_execute_tool(tool_name: str, params: dict[str, Any] | None = None) -> di
             note="Operator/review tools and hidden legacy tools are blocked from ncs_execute_tool.",
         )
     tool_params = dict(params or {})
+    if tool_name == "ncs_search" and "classification_filter" in tool_params:
+        # The scope checks below compare with this filter, so read it as the tool does.
+        tool_params["classification_filter"], _ = _classification_filter_input(tool_params["classification_filter"])
     route_query = tool_params.pop("_route_query", None)
     route_fingerprint = tool_params.pop("_route_fingerprint", None)
     normalized_context, normalized_job_scope = normalize_search_context_inputs(
@@ -3524,26 +4851,36 @@ def list_classifications(
     exact_filter(clauses, params, "c.sub_code", sub_code)
     like_filter(clauses, params, "c.sub_name", sub_name)
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    sql = f"""
-        SELECT
-            c.classification_id,
-            c.major_code, c.major_name,
-            c.middle_code, c.middle_name,
-            c.small_code, c.small_name,
-            c.sub_code, c.sub_name,
-            c.duty_def_api, c.duty_order,
-            COUNT(cu.unit_code) AS unit_count
-        FROM classifications c
-        LEFT JOIN competency_units cu ON cu.classification_id = c.classification_id
-        {where}
-        GROUP BY c.classification_id
-        ORDER BY c.major_code, c.middle_code, c.small_code, c.sub_code
-        LIMIT ?
-    """
     params.append(clamp_limit(limit, default=100))
     with open_db() as conn:
-        rows = conn.execute(sql, params).fetchall()
-    return {"classifications": rows_to_dicts(rows)}
+        # A few units carry another classification than their code says; the
+        # code decides here as it does in search and unit detail.
+        sql = f"""
+            SELECT
+                c.classification_id,
+                c.major_code, c.major_name,
+                c.middle_code, c.middle_name,
+                c.small_code, c.small_name,
+                c.sub_code, c.sub_name,
+                c.duty_def_api, c.duty_order,
+                COALESCE(units.unit_count, 0) AS unit_count,
+                COUNT(*) OVER () AS total_count
+            FROM classifications c
+            LEFT JOIN (
+                SELECT c.classification_id, COUNT(*) AS unit_count
+                FROM competency_units cu
+                {unit_classification_join(conn)}
+                GROUP BY c.classification_id
+            ) units ON units.classification_id = c.classification_id
+            {where}
+            ORDER BY c.major_code, c.middle_code, c.small_code, c.sub_code
+            LIMIT ?
+        """
+        rows = rows_to_dicts(conn.execute(sql, params).fetchall())
+    total_count = rows[0]["total_count"] if rows else 0
+    for row in rows:
+        row.pop("total_count", None)
+    return {"classifications": rows, "total_count": total_count}
 
 
 def get_competency_units(
@@ -3882,7 +5219,19 @@ from .search import (
     configure_search_runtime as _configure_search_runtime,
     search_ncs,
 )
-from .search.core import _ncs_search_boundary_match, resolve_ncs_search_context
+from .search.core import (
+    NCS_SEARCH_MAX_QUERY_WORDS,
+    _ncs_search_boundary_match,
+    _ncs_search_unit_lexicon,
+    partial_unit_matches,
+    shorter_query,
+    _NCS_SEARCH_CODE_ONLY,
+    _NCS_SEARCH_SET_ASIDE,
+    _NCS_SEARCH_UNIT_CODE,
+    job_of_department,
+    requested_subject,
+    resolve_ncs_search_context,
+)
 
 _configure_search_runtime(
     open_db_factory=lambda: open_db(),
@@ -4018,6 +5367,7 @@ def search_training_courses(
     limit: int = 20,
     link_limit: int = DEFAULT_COURSE_LINK_LIMIT,
     compact: bool = True,
+    unit_codes: list[str] | None = None,
 ) -> dict[str, Any]:
     """Search cached NCS training courses collected from openapi18."""
     with open_db() as conn:
@@ -4030,10 +5380,20 @@ def search_training_courses(
             limit=limit,
             link_limit=link_limit,
             compact=compact,
+            unit_codes=unit_codes,
+        )
+        total_count = training_count_courses(
+            conn,
+            query=query,
+            major_code=major_code,
+            unit_code=unit_code,
+            concept_query=concept_query,
+            unit_codes=unit_codes,
         )
     return tool_response(
         {
             "ok": True,
+            "total_count": total_count,
             "query": query,
             "major_code": major_code,
             "unit_code": unit_code,
@@ -4069,6 +5429,14 @@ def get_training_course(
     """Return one cached NCS training course with NCS unit and KSA concept links."""
     with open_db() as conn:
         result = training_get_course(conn, training_course_id, link_limit=link_limit)
+        unit_codes = sorted({str(link["unit_code"]) for link in result.get("unit_links") or []})
+        if unit_codes:
+            names = conn.execute(
+                "SELECT unit_code, unit_name_raw FROM competency_units "
+                f"WHERE unit_code IN ({', '.join('?' for _ in unit_codes)})",
+                unit_codes,
+            )
+            result["linked_unit_names"] = {row["unit_code"]: row["unit_name_raw"] for row in names}
     return tool_response(result, include_data_alias=False)
 
 
@@ -4298,6 +5666,7 @@ def search_qualification_items(
             "jm_nm",
             "exam_insti_nm",
             "compe_unit_name",
+            "organ_std_ver_cd",
             "ablt_unit_typ_cd",
             "ablt_unit_typ_nm",
             "min_edu_trng_tm",
@@ -4424,55 +5793,174 @@ def search_job_base_competencies(
     )
 
 
+def _unit_without_courses_response(typed: Any, code: str, given: dict[str, str]) -> dict[str, Any]:
+    """Why a unit code gave no course: no such unit, a classification it is not in, or no linked course."""
+    registered = _unit_code_hint(code).get("registered_unit_code")
+    if not registered:
+        return _unit_not_found_response(typed, [])
+    levels = zip(("major_code", "middle_code", "small_code", "sub_code"), re.findall(r"\d\d", registered))
+    outside = {key: given[key] for key, digits in levels if given.get(key) and given[key] != digits}
+    if outside:
+        response = not_found_response(
+            f"{registered}은(는) 등록된 능력단위이지만 함께 넣은 분류"
+            f"({', '.join(f'{key}={value}' for key, value in outside.items())})에 속하지 않습니다. 분류를 빼고 다시 요청하세요."
+        )
+        response["error"]["outside_classification"] = outside
+    else:
+        response = not_found_response(
+            f"{registered}은(는) 등록된 능력단위이지만, 이 서버에 수집된 훈련과정 가운데 연결된 것이 없습니다."
+        )
+    response["error"]["registered_unit_code"] = registered
+    return response
+
+
+def _unit_a_question_is_about(conn: Any, query: Any) -> str | None:
+    """The one unit code of '0202020103 교육 추천해줘' or '0202020103 인력채용 교육'; None when another job is named too."""
+    text = unicodedata.normalize("NFKC", str(query)).strip()
+    codes = set(_NCS_SEARCH_UNIT_CODE.findall(text))
+    if len(codes) != 1:
+        return None
+    code = codes.pop()
+    rest = " ".join(_NCS_SEARCH_UNIT_CODE.sub(" ", text).split())
+    if not rest or names_no_job(rest, TASK_TRAINING):
+        return code
+    subject = re.sub(r"\W", "", requested_subject(conn, rest, also=TRAINING_REQUEST_WORD_RE))
+    names = conn.execute(
+        "SELECT unit_name_raw FROM competency_units WHERE unit_code = :code OR SUBSTR(unit_code, 1, 10) = :code", {"code": code}
+    ).fetchall()
+    return code if subject and any(subject in re.sub(r"\W", "", str(row[0])) for row in names) else None
+
+
+def _clarification_units(
+    clarification: dict[str, Any], query: str, classification_filter: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Units to choose from: those the scope lookup matched, then what ncs_search finds."""
+    matched = [row for row in clarification.get("candidates") or [] if isinstance(row, dict) and row.get("unit_code")]
+    matched.sort(key=lambda row: row.get("candidate_type") != "unit")
+    codes = [str(row["unit_code"]) for row in matched]
+    if len(set(codes)) < 5:
+        found = search_ncs(
+            query=query, scope="unit", limit=5, classification_filter=classification_filter or None
+        ).get("results", [])
+        codes.extend(str(row["id"]) for row in found if row.get("type") == "unit")
+    codes = list(dict.fromkeys(codes))[:5]
+    with open_db() as conn:
+        rows = conn.execute(
+            "SELECT cu.unit_code, cu.unit_name_raw AS unit_name, "
+            "c.major_name, c.middle_name, c.small_name, c.sub_name "
+            f"FROM competency_units cu {unit_classification_join(conn)} "
+            f"WHERE cu.unit_code IN ({', '.join('?' for _ in codes)})",
+            codes,
+        ).fetchall() if codes else []
+    by_code = {row["unit_code"]: dict(row) for row in rows}
+    return [by_code[code] for code in codes if code in by_code]
+
+
 @mcp.tool(structured_output=False)
 @guard_public_tool
 def recommend_training_for_task(
-    criteria_id: int | None = None,
-    unit_code: str | None = None,
-    query: str | None = None,
-    major_code: str | None = None,
-    middle_code: str | None = None,
-    small_code: str | None = None,
-    sub_code: str | None = None,
-    mode: str = "all",
-    current_concepts: list[str] | None = None,
-    preferred_max_hours: float | None = None,
-    preferred_methods: list[str] | None = None,
-    limit: int = 5,
-    save: bool = False,
-    compact: bool = False,
+    criteria_id: Annotated[int | None, Field(description="수행준거 ID")] = None,
+    unit_code: Annotated[str | None, Field(description="능력단위코드. 알면 가장 정확")] = None,
+    query: Annotated[str | None, Field(description="업무 이름. 예: 급여")] = None,
+    major_code: Annotated[str | None, Field(description="대분류 두 자리")] = None,
+    middle_code: Annotated[str | None, Field(description="중분류 두 자리")] = None,
+    small_code: Annotated[str | None, Field(description="소분류 두 자리")] = None,
+    sub_code: Annotated[str | None, Field(description="세분류 두 자리")] = None,
+    mode: Annotated[str, Field(description="쓰지 않음")] = "all",
+    current_concepts: Annotated[list[str] | None, Field(description="이미 아는 지식·기술. 모자란 쪽을 먼저 추천")] = None,
+    preferred_max_hours: Annotated[float | None, Field(description="원하는 최대 시간")] = None,
+    preferred_methods: Annotated[list[str] | None, Field(description="집체훈련, 원격훈련, 현장실습")] = None,
+    limit: Annotated[int, Field(description="받을 개수")] = 5,
+    save: Annotated[bool, Field(description="쓰지 않음")] = False,
+    compact: Annotated[bool, Field(description="짧게 받기")] = False,
 ) -> dict[str, Any]:
-    """과업의 수행준거와 KSA 근거로 훈련과정을 추천합니다. Recommend training from task evidence.
+    """업무나 능력단위에 맞는 훈련과정을 수행준거와 KSA 근거로 추천합니다. Recommend training from task evidence.
 
     The legacy save parameter is accepted for compatibility; MCP never saves results.
     """
-    result, capacity, failure = execute_capacity_bound_recommendation(
-        "recommend_training_for_task",
-        lambda conn: training_recommend_for_task(
-            conn,
-            criteria_id=criteria_id,
-            unit_code=unit_code,
-            query=query,
-            major_code=major_code,
-            middle_code=middle_code,
-            small_code=small_code,
-            sub_code=sub_code,
-            mode=mode,
-            current_concepts=current_concepts,
-            preferred_max_hours=preferred_max_hours,
-            preferred_methods=preferred_methods,
-            limit=limit,
-            save=False,
-        ),
-    )
-    if failure is not None:
-        return failure
-    try:
-        assert result is not None
+    given = {"major_code": major_code, "middle_code": middle_code, "small_code": small_code, "sub_code": sub_code}
+    codes, problem = _classification_filter_input({key: value for key, value in given.items() if value not in (None, "")})
+    if problem:
+        return error_response("invalid_tool_parameters", tool_name="recommend_training_for_task", message=problem)
+    major_code, middle_code, small_code, sub_code = (codes.get(key) for key in given)
+    if query and not unit_code and criteria_id is None:
+        text = unicodedata.normalize("NFKC", str(query)).strip()
+        asked = without_requester(_NCS_SEARCH_SET_ASIDE.sub("", text))
+        if asked != text:
+            query = text = asked
+        if (
+            # ... was read as every unit there is, and one of them recommended.
+            not any(character.isalpha() for character in text) and not _NCS_SEARCH_CODE_ONLY.fullmatch(text)
+            # 신입사원 교육 추천해줘 asks for a job first; 교육 by itself may be the job.
+            or not codes and " " in text and names_no_job(query, TASK_TRAINING)
+        ):
+            return error_response("missing_task_locator", message=_JOB_NAME_MISSING)
+
+    def recommend(conn: Any) -> dict[str, Any]:
+        """Everything that reads the database, so that the capacity limit covers all of it."""
+        given_code, subject = unit_code, query
+        if query and not unit_code and criteria_id is None:
+            given_code = _unit_a_question_is_about(conn, query)
+            subject = None if given_code else query
+        code = given_code
+        if given_code:
+            code, versions = _resolve_unit_code_input(given_code)
+            if versions:
+                return _unit_not_found_response(given_code, versions)
+        elif query and criteria_id is None:
+            subject = _training_subject(conn, query)
+        located = bool(given_code) or criteria_id is not None
+        # Next to a unit or a criterion, the question can only pick a task inside it.
+        for wanted in dict.fromkeys((subject, None) if located else (subject,)):
+            result = training_recommend_for_task(
+                conn,
+                criteria_id=criteria_id,
+                unit_code=code,
+                query=wanted,
+                major_code=major_code,
+                middle_code=middle_code,
+                small_code=small_code,
+                sub_code=sub_code,
+                mode=mode,
+                current_concepts=current_concepts,
+                preferred_max_hours=preferred_max_hours,
+                preferred_methods=preferred_methods,
+                limit=limit,
+                save=False,
+            )
+            if result.get("ok"):
+                break
         if compact:
             result = training_compact_task_response(result, recommendation_limit=limit)
         if result.get("ok"):
             result.setdefault("disclaimer", DISCLAIMER)
+        clarification = result.get("clarification")
+        error_code = (result.get("error") or {}).get("code") if result.get("ok") is False else None
+        unknown = _unknown_classification_text(codes) if codes and error_code else None
+        if unknown:
+            result = not_found_response(unknown)
+            result["error"]["unknown_classification"] = True
+        elif error_code == "NOT_FOUND" and given_code:
+            result = _unit_without_courses_response(given_code, code, codes)
+        elif error_code == "NOT_FOUND" and criteria_id is not None:
+            result = not_found_response(
+                f"수행준거를 찾을 수 없습니다: {_echo_input(criteria_id)}. "
+                "수행준거 ID는 ncs_unit_detail(include=[\"criteria\"])이나 ncs_search(scope=\"criteria\")에서 확인하세요."
+            )
+        elif error_code == "missing_task_locator":
+            result["error"]["message"] = (
+                "추천할 대상이 없습니다. 직무나 과업 이름은 query에, 능력단위코드는 unit_code에, "
+                "수행준거 ID는 criteria_id에 넣으세요."
+            )
+        elif subject and isinstance(clarification, dict):
+            clarification["units"] = _clarification_units(clarification, subject, codes)
+        return result
+
+    result, capacity, failure = execute_capacity_bound_recommendation("recommend_training_for_task", recommend)
+    if failure is not None:
+        return failure
+    try:
+        assert result is not None
         result["capacity"] = capacity
         return tool_response(result)
     except Exception as exc:

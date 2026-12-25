@@ -84,9 +84,10 @@ def result_contract_fingerprint(result: dict[str, Any]) -> str:
 
 def identify_search_type(sql: str) -> str:
     normalized = " ".join(sql.lower().split())
-    if "from ksa_items " in normalized:
+    # A search inside a classification starts from its units and joins the criteria or KSA rows to them.
+    if "from ksa_items " in normalized or "join ksa_items " in normalized:
         return "ksa"
-    if "from performance_criteria " in normalized:
+    if "from performance_criteria " in normalized or "join performance_criteria " in normalized:
         return "criteria"
     if "from competency_elements " in normalized:
         return "element"

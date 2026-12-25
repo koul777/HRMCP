@@ -118,6 +118,12 @@ class ProfileNcsSearchSqlTests(unittest.TestCase):
         self.assertEqual(
             profile.identify_search_type("SELECT * FROM ksa_items ki"), "ksa"
         )
+        for table, search_type in (("performance_criteria", "criteria"), ("ksa_items", "ksa")):
+            joined = (
+                "SELECT * FROM competency_units cu CROSS JOIN competency_elements ce ON 1=1 "
+                f"CROSS JOIN {table} leaf ON leaf.element_id = ce.element_id"
+            )
+            self.assertEqual(profile.identify_search_type(joined), search_type)
 
     def test_query_plan_classification(self) -> None:
         plan = profile.classify_query_plan(

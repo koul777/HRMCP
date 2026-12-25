@@ -14,13 +14,17 @@ from typing import Any
 from ncs_mcp.query_router import (
     NCS_SEARCH_CONTEXT_RESOLVER_VERSION,
     NCS_SEARCH_CONTEXT_SCHEMA,
+    TRAINING_REQUEST_WORD_RE,
     _strip_ncs_standard_request_prefix,
     normalize_search_context_inputs,
+    request_subjects,
+    requester_job,
+    without_requester,
     search_context_request_contract,
 )
 from ncs_mcp.classification_identity import unit_classification_join
 
-from . import practitioner_phrases
+from . import practitioner_phrases, sentence_match, task_evidence
 from .prefix_index import (
     PREFIX_FTS_REQUIRED_MANIFEST,
     PREFIX_FTS_TABLES,
@@ -349,15 +353,31 @@ _NCS_SEARCH_QUERY_INTENT_BLOCKERS = {
 }
 
 
+class _SeparatorTable(dict):
+    """str.translate table that turns white space and punctuation into a space, one code point at a time."""
+
+    def __missing__(self, code: int) -> int:
+        character = chr(code)
+        separates = character.isspace() or unicodedata.category(character).startswith("P")
+        self[code] = 32 if separates else code
+        return self[code]
+
+
+_NCS_SEARCH_SEPARATORS = _SeparatorTable()
+_NCS_SEARCH_JOINED_CODE = re.compile(r"[A-Za-z0-9]+_[A-Za-z0-9]+")
+
+
 def _normalize_ncs_search_text(value: Any) -> str:
     text = unicodedata.normalize("NFKC", str(value or "")).strip()
-    if re.fullmatch(r"[A-Za-z0-9]+_[A-Za-z0-9]+", text):
+    if _NCS_SEARCH_JOINED_CODE.fullmatch(text):
         return text
-    normalized = [
-        " " if character.isspace() or unicodedata.category(character).startswith("P") else character
-        for character in text
-    ]
-    return re.sub(r"\s+", " ", "".join(normalized)).strip()
+    return " ".join(text.translate(_NCS_SEARCH_SEPARATORS).split())
+
+
+@functools.lru_cache(maxsize=4096)
+def _folded_ncs_search_text(value: Any) -> str:
+    """The scans test one row for several words and again for its rank."""
+    return _normalize_ncs_search_text(value).casefold()
 
 
 _NCS_SEARCH_REQUEST_VERB = (
@@ -424,8 +444,20 @@ def _ncs_search_prompt_subject(query: str) -> str:
     return subject
 
 
+# A pasted document names no single task, and SQLite refuses an expression with
+# one term per word of it.
+NCS_SEARCH_MAX_QUERY_WORDS = 100
+_NCS_SEARCH_COUNT_BATCH = 400
+_NCS_SEARCH_MAX_WORD_CHARS = 200
+
+
 def _normalize_ncs_search_query(query: str) -> tuple[str, list[str], list[str]]:
     normalized = _normalize_ncs_search_text(_ncs_search_prompt_subject(query))
+    words = normalized.split()
+    if len(words) > NCS_SEARCH_MAX_QUERY_WORDS or any(len(word) > _NCS_SEARCH_MAX_WORD_CHARS for word in words):
+        normalized = " ".join(
+            word[:_NCS_SEARCH_MAX_WORD_CHARS] for word in words[:NCS_SEARCH_MAX_QUERY_WORDS]
+        )
     query_tokens = normalized.split()[:_NCS_SEARCH_FALLBACK_TOKEN_BOUND]
     fallback_tokens = [token for token in query_tokens if len(token) > 1]
     # Bound the expensive fallback predicates, not the literal phrase. Official
@@ -583,6 +615,9 @@ _NCS_SEARCH_TERM_PARTICLES = (
     ("가", "vowel"), ("과", "consonant"), ("와", "vowel"),
     ("로", "vowel_or_rieul"), ("의", "any"), ("에", "any"),
 )
+# Particles that seldom end a noun; 이, 가, 별 and 들 do (차이, 평가, 개별).
+_NCS_SEARCH_NOUN_PARTICLE = re.compile(r"(?:의|을|를|과|와|은|는|에|에서|으로|로)$")
+_NCS_SEARCH_PARTICLE_ENDINGS = frozenset({"", *(suffix for suffix, _ in _NCS_SEARCH_TERM_PARTICLES)})
 # Endings that mark a remaining word as a predicate or modifier.  In a long
 # query such a word is dropped unless an official unit name contains it.
 # Syllables that also end common nouns (문서, 재고, 화면, 복지, 전기) are
@@ -652,6 +687,17 @@ def _ncs_search_term_stems(word: str) -> list[str]:
     return list(dict.fromkeys(reversed(stems)))
 
 
+# A three-syllable noun missing from the unit corpus is mostly a two-syllable noun
+# with a suffix: 출장비, 성과급, 퇴직자.  Where both halves are corpus words, the
+# criteria and KSA text using such a word agrees with the first half 614 times and
+# with the last half 142 times.  The last half is a head only after a prefix
+# (재시험, 미준수); otherwise 연봉제 would become 봉제 and 출장비 장비.
+_NCS_SEARCH_TRISYLLABLE = re.compile(r"[가-힣]{3}")
+# 들어간, 찾아낼, 채워진: two verbs in one word, whose first half (들어) is no noun like 인력 in 인력풀.
+_NCS_SEARCH_JOINED_VERB = re.compile(r"[가-힣][어아여워와려져춰눠켜쳐펴겨혀러해][간갈낸낼난온올본볼준줄둔둘진질설서야져]")
+_NCS_SEARCH_NOUN_PREFIXES = frozenset("가과기댐리면모물미반본비선손신열오외원육재저종중차총칠타폐")
+
+
 def _ncs_search_compound_pieces(word: str) -> list[str]:
     """Return the prefix/suffix pieces of a closed compound, longest first."""
     if not re.fullmatch(r"[가-힣]{3,}", word):
@@ -664,6 +710,31 @@ def _ncs_search_compound_pieces(word: str) -> list[str]:
     return pieces
 
 
+# 인사업무, 채용담당자: the word for the work written onto the job it belongs to.
+_NCS_SEARCH_ATTACHED_FRAMING = re.compile(
+    r"([가-힣]{2,}?)((?:업무|직무|담당자?|실무자?|부서)+)(?:(?<=자)(?:에게|한테|[이가을를은는의용]))?"
+)
+_NCS_SEARCH_STAFF_TRAINING = re.compile(
+    r"[가-힣]{2,}\s?(?:담당자?|실무자|팀(?:장|원)?|본부)\S{0,2}\s(?:\S+\s){0,3}(?:교육훈련|교육|훈련|강의|연수|들을|받을|배울)"
+)
+# 시설관리팀, 경영지원본부: units are named after the job. 실, 부, 과 and 처 also end nouns (결과, 거래처, 접합부),
+# so they are read as departments only when they are the whole question.
+_NCS_SEARCH_TEAM = re.compile(r"([가-힣]{2,})(?:팀(?:장|원)?|본부장?)(?:에서|에게|한테|[이가은는을를의용])?")
+_NCS_SEARCH_OFFICE = re.compile(
+    r"([가-힣]{4,}|인사|총무|기획|전략|재무|회계|예산|홍보|감사|법무|노무|구매|계약|교육|연구|행정|안전|시설|전산|정보|보안|민원|비서|영업|품질|심사|평가)"
+    r"(?:실|부|과|처|국|센터)장?"
+)
+_NCS_SEARCH_NEWCOMERS = frozenset({"신입", "신입사원", "신입직원"})
+# 비서가 하는 일: 이 and 가 also end nouns (평가, 높이), so the rest of the word has to be a unit-name word.
+_NCS_SEARCH_SUBJECT_PARTICLE = re.compile(r"[이가]")
+# 경비원, 행정직, 안전관리자, 운전기사, 사무보조: the person written onto the work.
+_NCS_SEARCH_PERSON_TITLE = re.compile(r"([가-힣]{2,}?)(?:보조원?|실무원|실무사|요원|기사|사원|직|(?<=관리)자|(?<=감독)자|([원사]))")
+_NCS_SEARCH_NO_PERSON_TITLES = frozenset({
+    "계약직", "정규직", "무기직", "임시직", "일용직", "공무직", "별정직", "촉탁직", "파견직",
+    "유치원", "대학원", "요양원", "보육원", "동물원", "식물원",
+})
+
+
 class _NcsUnitLexicon:
     """Word-level document frequencies of unit names and definitions.
 
@@ -674,7 +745,9 @@ class _NcsUnitLexicon:
     they rank specificity and never decide a match by themselves.
     """
 
-    __slots__ = ("total", "_name_words", "_name_counts", "_any_words", "_any_counts", "typo_index")
+    __slots__ = (
+        "total", "_names", "_spaced_names", "_name_words", "_name_counts", "_any_words", "_any_counts", "typo_index",
+    )
 
     def __init__(self, rows: list[Any]) -> None:
         name_df: Counter[str] = Counter()
@@ -685,11 +758,24 @@ class _NcsUnitLexicon:
             words.update(_NCS_SEARCH_LEXICON_WORD(_ncs_search_lexicon_text(definition)))
             any_df.update(words)
         self.total = len(rows)
+        self._names = {self._name_key(name) for name, _ in rows}
+        self._spaced_names = self._spaced_name_pieces(self._names)
         self._name_words = sorted(name_df)
         self._name_counts = [name_df[word] for word in self._name_words]
         self._any_words = sorted(any_df)
         self._any_counts = [any_df[word] for word in self._any_words]
         self.typo_index = UnitNameTypoIndex(self._name_words)
+
+    @staticmethod
+    def _name_key(name: Any) -> str:
+        return " ".join(_NCS_SEARCH_LEXICON_WORD(_ncs_search_lexicon_text(name)))
+
+    def has_name(self, text: str) -> bool:
+        return self._name_key(text) in self._names
+
+    def in_a_name(self, text: str) -> bool:
+        key = self._name_key(text)
+        return any(key in name for name in self._names)
 
     @staticmethod
     def _prefix_count(words: list[str], counts: list[int], term: str, cap: int) -> int:
@@ -701,6 +787,101 @@ class _NcsUnitLexicon:
                 return cap
             index += 1
         return total
+
+    @staticmethod
+    def _spaced_name_pieces(names: set[str]) -> dict[str, str]:
+        """Joined spelling -> spaced one, for whole names and for runs of words inside them."""
+        pieces: Counter[str] = Counter()
+        for name in names:
+            words = name.split()
+            for size in range(2, len(words)):
+                for start in range(len(words) - size + 1):
+                    pieces[" ".join(words[start:start + size])] += 1
+        spaced: dict[str, str] = {}
+        for piece, _ in sorted(pieces.items(), key=lambda item: (item[1], item[0])):
+            spaced[piece.replace(" ", "")] = piece
+        spaced.update((name.replace(" ", ""), name) for name in sorted(names) if " " in name)
+        return spaced
+
+    def official_spacing(self, word: str, *, whole: bool = False) -> str | None:
+        """Most official names have spaces that people leave out: 회의운영 -> 회의 운영.
+
+        ``whole`` asks for a complete name that no unit has in the joined spelling.
+        """
+        key = self._name_key(word)
+        spaced = self._spaced_names.get(key)
+        if whole and (key in self._names or spaced not in self._names):
+            return None if self._prefix_count(self._any_words, self._any_counts, key, 1) else spaced
+        return spaced
+
+    def framed_job(self, word: str) -> str | None:
+        """인사업무, 채용담당자 -> 인사, 채용, unless a unit is named that way (민원업무 수행)."""
+        framed = _NCS_SEARCH_ATTACHED_FRAMING.fullmatch(word)
+        job = framed.group(1) if framed else ""
+        if (
+            not job or job in _NCS_SEARCH_GENERIC_TOKENS or job in _NCS_SEARCH_LONG_QUERY_STOPWORDS
+            or self._prefix_count(self._name_words, self._name_counts, _ncs_search_lexicon_text(word), 1)
+            or not self._prefix_count(self._any_words, self._any_counts, _ncs_search_lexicon_text(job), 1)
+        ):
+            return None
+        return job
+
+    def two_words(self, *spellings: str) -> tuple[str, str] | None:
+        """급여명세서 -> 급여, 명세서: no official text has it, both halves begin words of it; the commoner cut wins."""
+        if any(self.counts(word)[1] or _candidate_ncs_search_expansion_bases(word) for word in spellings):
+            return None  # 인력채용관리 is left to managed_job and the morphology tier
+        cuts = []
+        for word in spellings:
+            for size in range(2, len(word) - 1) if re.fullmatch(r"[가-힣]{4,8}", word) else ():
+                halves = word[:size], word[size:]
+                if not _NCS_SEARCH_GENERIC_TOKENS.issuperset(halves):
+                    cuts.append((min(self.counts(half)[1] for half in halves), -len(word), halves))
+        commoner, _, halves = max(cuts, default=(0, 0, None))
+        return halves if commoner else None
+
+    def managed_job(self, word: str) -> str | None:
+        """채용관리, 회의관리 -> 채용, 회의 when units are named after the job but none is named 채용관리."""
+        key = _ncs_search_lexicon_text(word)
+        if self._prefix_count(self._name_words, self._name_counts, key, 1):
+            return None
+        for job in _candidate_ncs_search_expansion_bases(word):
+            if job in _NCS_SEARCH_GENERIC_TOKENS or job in _NCS_SEARCH_LONG_QUERY_STOPWORDS or job == "자기":
+                continue  # 자기관리 is about oneself, units named 자기 are about magnets
+            if any(job in name for name in self._names):
+                return job
+            if self.has_word(job) and not self._prefix_count(self._any_words, self._any_counts, key, 1):
+                return job
+        return None
+
+    def titled_job(self, word: str, *, alone: bool) -> str | None:
+        """경비원 -> 경비, 사무보조 -> 사무 when official text uses the shorter word by itself."""
+        titled = _NCS_SEARCH_PERSON_TITLE.fullmatch(word)
+        job = titled.group(1) if titled else ""
+        if (
+            not job or word in _NCS_SEARCH_NO_PERSON_TITLES or titled.group(2) and not alone
+            or alone and (job in _NCS_SEARCH_GENERIC_TOKENS or job in _NCS_SEARCH_LONG_QUERY_STOPWORDS)
+            or self._prefix_count(self._name_words, self._name_counts, _ncs_search_lexicon_text(word), 1)
+        ):
+            return None
+        return job
+
+    def has_word(self, term: str) -> bool:
+        """Whether official text has exactly this word: 채용 does, the 노사협 of 노사협의 does not."""
+        key = _ncs_search_lexicon_text(term)
+        index = bisect.bisect_left(self._any_words, key)
+        return index < len(self._any_words) and self._any_words[index] == key
+
+    def stands_alone(self, term: str) -> bool:
+        """Whether official text uses the term as a word (퇴직, 출장), not just inside others (인공지능)."""
+        key = _ncs_search_lexicon_text(term)
+        index = bisect.bisect_left(self._any_words, key)
+        alone = total = 0
+        while index < len(self._any_words) and self._any_words[index].startswith(key):
+            total += self._any_counts[index]
+            if self._any_words[index][len(key):] in _NCS_SEARCH_PARTICLE_ENDINGS:
+                alone += self._any_counts[index]
+            index += 1
+        return alone > 0 and alone * 20 >= total
 
     def counts(self, term: str) -> tuple[int, int]:
         key = _ncs_search_lexicon_text(term)
@@ -736,7 +917,11 @@ def _ncs_search_unit_lexicon(conn: Any) -> _NcsUnitLexicon:
                 max_rowid = conn.execute(
                     "SELECT MAX(rowid) FROM competency_units"
                 ).fetchone()[0]
-                key = (row[2], stat.st_size, stat.st_mtime_ns, int(max_rowid or 0))
+                # Until a checkpoint, a write reaches only the -wal file.  Readers
+                # make and drop an empty one, which says nothing about the data.
+                wal = os.stat(row[2] + "-wal") if os.path.exists(row[2] + "-wal") else None
+                written = max(stat.st_mtime_ns, wal.st_mtime_ns if wal and wal.st_size else 0)
+                key = (row[2], stat.st_size, written, int(max_rowid or 0))
     except (OSError, IndexError, TypeError):
         key = None
     if key is not None:
@@ -758,12 +943,44 @@ def _ncs_search_unit_lexicon(conn: Any) -> _NcsUnitLexicon:
     return lexicon
 
 
+_NCS_SENTENCE_INDEX_CACHE: dict[int, tuple[_NcsUnitLexicon, str, sentence_match.SentenceIndex]] = {}
+
+
+def _ncs_search_sentence_order(
+    conn: Any, question: str, *, classification_join: str, scope_clause: str, scope_params: dict[str, str],
+) -> tuple[list[str], bool]:
+    """Units by the pieces of a question, best first, and whether machine-written hints were read."""
+    asked = sentence_match.question_pieces(_ncs_search_lexicon_text(question))
+    if not asked:
+        return [], False
+    # One index per lexicon: both are built from the same rows and dropped together.
+    lexicon = _ncs_search_unit_lexicon(conn)
+    phrase_table = practitioner_phrases.TABLE if practitioner_phrases.has_phrase_table(conn) else ""
+    with _NCS_UNIT_LEXICON_LOCK:
+        held = _NCS_SENTENCE_INDEX_CACHE.get(0)
+        if held is None or held[0] is not lexicon or held[1] != phrase_table:
+            held = lexicon, phrase_table, sentence_match.build_index(
+                conn, _ncs_search_lexicon_text, classification_join=classification_join, phrase_table=phrase_table,
+            )
+            _NCS_SENTENCE_INDEX_CACHE[0] = held
+    within = {
+        str(row[0]) for row in conn.execute(
+            f"SELECT cu.unit_code FROM competency_units cu {classification_join} WHERE {scope_clause}", scope_params,
+        )
+    } if scope_clause else None
+    scores = held[2].scores(asked, within=within)
+    return held[2].with_criteria(
+        asked, scores, sentence_match.criteria_of(conn, scores, _ncs_search_lexicon_text),
+    ) if scores else [], bool(phrase_table)
+
+
 def _ncs_search_unit_term_counts(
     conn: Any,
     terms: list[str],
     classification_filter: dict[str, str],
     *,
     normalized: bool | str,
+    counted: dict[str, tuple[int, int]] | None = None,
 ) -> tuple[int, dict[str, int], dict[str, int]]:
     """Count units whose name, and name or definition, contain each term.
 
@@ -771,20 +988,40 @@ def _ncs_search_unit_term_counts(
     classification filter the cached unit lexicon answers in memory.  Inside a
     filtered scope (a small corpus) one SQL pass applies the same boundary
     UDF after a LIKE prefilter; column expressions come from fixed
-    server-side text and terms stay bound.
+    server-side text and terms stay bound.  ``counted`` carries what one search
+    already counted in its scope, so that no step reads the scope for it again.
     """
     terms = list(dict.fromkeys(term for term in terms if term))
     if not terms:
         return 0, {}, {}
+    lexicon = _ncs_search_unit_lexicon(conn)
     if not classification_filter:
-        lexicon = _ncs_search_unit_lexicon(conn)
         name_counts: dict[str, int] = {}
         any_counts: dict[str, int] = {}
         for term in terms:
             name_counts[term], any_counts[term] = lexicon.counts(term)
         return lexicon.total, name_counts, any_counts
+    counted = {} if counted is None else counted
+    for term in terms:
+        # A word no unit has at all is not in the scope either.  Long unknown words are cut into
+        # hundreds of pieces, and SQLite answers with at most 2,000 columns.
+        if re.fullmatch(r"[가-힣]+", term) and not lexicon.counts(term)[1]:
+            counted[term] = (0, 0)
+    missing = [term for term in terms if term not in counted]
+    while missing or "" not in counted:
+        batch, missing = missing[:_NCS_SEARCH_COUNT_BATCH], missing[_NCS_SEARCH_COUNT_BATCH:]
+        counted.update(_ncs_search_scoped_term_counts(conn, batch, classification_filter, normalized=normalized))
+    return (
+        counted[""][0], {term: counted[term][0] for term in terms}, {term: counted[term][1] for term in terms},
+    )
+
+
+def _ncs_search_scoped_term_counts(
+    conn: Any, terms: list[str], classification_filter: dict[str, str], *, normalized: bool | str,
+) -> dict[str, tuple[int, int]]:
+    """Name and name-or-definition counts per term inside a classification; the empty term holds its size."""
     params: dict[str, Any] = {}
-    projections: list[str] = []
+    projections: list[str] = ["COUNT(*)"]
     for index, term in enumerate(terms):
         # The token_ prefix makes _normalized_ncs_search_params bind both the
         # normalized and raw forms, as the tier predicates do.
@@ -808,17 +1045,16 @@ def _ncs_search_unit_term_counts(
     params.update(scope_params)
     classification_join = unit_classification_join(conn)
     row = conn.execute(
-        f"SELECT COUNT(*), {', '.join(projections)} FROM competency_units cu "
+        f"SELECT {', '.join(projections)} FROM competency_units cu "
         f"{classification_join} "
         f"WHERE {scope_clause}",
         params,
     ).fetchone()
-    name_counts = {}
-    any_counts = {}
+    total = int(row[0] or 0)
+    counts = {"": (total, total)}
     for index, term in enumerate(terms):
-        name_counts[term] = int(row[1 + index * 2] or 0)
-        any_counts[term] = int(row[2 + index * 2] or 0)
-    return int(row[0] or 0), name_counts, any_counts
+        counts[term] = (int(row[1 + index * 2] or 0), int(row[2 + index * 2] or 0))
+    return counts
 
 
 def _ncs_search_idf(total: int, frequency: int) -> float:
@@ -838,6 +1074,7 @@ def _ncs_search_unit_typo_terms(
     *,
     normalized: bool | str,
     context_words: list[str] | None = None,
+    counted: dict[str, tuple[int, int]] | None = None,
 ) -> dict[str, str]:
     """Offer only unique official-name spellings for absent query words.
 
@@ -865,7 +1102,7 @@ def _ncs_search_unit_typo_terms(
     if not hints:
         return {}
     _, name_counts, _ = _ncs_search_unit_term_counts(
-        conn, list(hints.values()), classification_filter, normalized=normalized,
+        conn, list(hints.values()), classification_filter, normalized=normalized, counted=counted,
     )
     valid: dict[str, str] = {}
     for word, term in hints.items():
@@ -943,6 +1180,29 @@ def _ncs_search_unit_typo_context_matches(
     ).fetchone() is not None
 
 
+def _ncs_search_titled_job(conn: Any, lexicon: _NcsUnitLexicon, word: str, *, alone: bool) -> str | None:
+    """The work in a job title, if official text has it: 경비원 -> 경비, 환경미화원 -> 환경미화 (a 세분류), 미화원 -> 환경미화."""
+    job = lexicon.titled_job(word, alone=alone)
+    if not job or lexicon.has_word(job):
+        return job
+    names = {
+        name
+        for row in conn.execute(
+            "SELECT DISTINCT small_name, sub_name FROM classifications WHERE small_name LIKE :job OR sub_name LIKE :job",
+            {"job": f"%{job}"},
+        ).fetchall()
+        for name in row
+        if str(name or "").endswith(job)
+    }
+    if job in names or len(names) == 1:
+        return job if job in names else names.pop()
+    if len(word) - len(job) == 1 and lexicon.has_word(word[-2:]):
+        return None  # 재정지원 ends in 지원, not in a person
+    # 시설경비원, 급식조리원: the work is at the end, what it is done to comes first.
+    tails = (job[-size:] for size in range(len(job) - 1, 1, -1))
+    return next((tail for tail in tails if tail not in _NCS_SEARCH_GENERIC_TOKENS and lexicon.has_word(tail)), None)
+
+
 def _select_ncs_search_unit_terms(
     conn: Any,
     phrase: str,
@@ -950,6 +1210,7 @@ def _select_ncs_search_unit_terms(
     classification_filter: dict[str, str],
     *,
     normalized: bool | str,
+    counted: dict[str, tuple[int, int]] | None = None,
 ) -> tuple[list[str], dict[str, str], list[str]]:
     """Resolve query words into unit-corpus terms for fallback ranking.
 
@@ -986,6 +1247,7 @@ def _select_ncs_search_unit_terms(
     words = list(dict.fromkeys(words))
     if not words:
         return [], {}, []
+    counted = {} if counted is None else counted
     stems_by_word = {word: _ncs_search_term_stems(word) for word in words}
     probe_terms = [
         term
@@ -993,11 +1255,11 @@ def _select_ncs_search_unit_terms(
         for term in (word, *stems_by_word[word])
     ]
     total, name_counts, any_counts = _ncs_search_unit_term_counts(
-        conn, probe_terms, classification_filter, normalized=normalized,
+        conn, probe_terms, classification_filter, normalized=normalized, counted=counted,
     )
     if total <= 1:
         corrections = _ncs_search_unit_typo_terms(
-            conn, words, stems_by_word, classification_filter, normalized=normalized,
+            conn, words, stems_by_word, classification_filter, normalized=normalized, counted=counted,
         ) if total else {}
         if corrections:
             bound = _NCS_SEARCH_UNIT_TERM_LIMIT if long_query else _NCS_SEARCH_FALLBACK_TOKEN_BOUND
@@ -1007,14 +1269,54 @@ def _select_ncs_search_unit_terms(
             }, []
         return [], {}, []
 
+    lexicon = _ncs_search_unit_lexicon(conn)
+
+    def is_particle_form(word: str) -> bool:
+        # 노사협의 is in the corpus and 노사협 is not a word of it, so 의 belongs to the noun there.
+        known = lexicon.has_word if any_counts.get(word, 0) else any_counts.get
+        return bool(_NCS_SEARCH_NOUN_PARTICLE.search(word)) and any(map(known, stems_by_word[word]))
+
+    def in_scope(term: str | None) -> str | None:
+        if term and classification_filter and not _ncs_search_unit_term_counts(
+            conn, [term], classification_filter, normalized=normalized, counted=counted,
+        )[2].get(term):
+            return None
+        return term
+
+    has_plain_word = any(any_counts.get(word, 0) and not is_particle_form(word) for word in words)
     resolved: list[tuple[str, str]] = []
     unresolved: list[str] = []
     for word in words:
         stems = stems_by_word[word]
         if not long_query:
-            # Keep present words and particle forms whose stem the morphology
-            # fill tier already recovers; only closed compounds move.
-            if any_counts.get(word, 0) or any(any_counts.get(stem, 0) for stem in stems):
+            # Keep present words.  When every word carries a particle the
+            # morphology fill tier recovers them; next to a plain word (급여의
+            # 계산) that word alone would fill the page first.
+            job = in_scope(
+                lexicon.framed_job(word)
+                or (_ncs_search_titled_job(conn, lexicon, word, alone=len(words) == 1) if word == words[-1] else None)
+            )
+            spaced = in_scope(lexicon.official_spacing(word, whole=len(words) == 1))
+            stem = next((stem for stem in stems if any_counts.get(stem, 0)), None)
+            if job:
+                # An alias in the source data may already tie the two together (인사직무).
+                aliased = not any_counts.get(word, 0) and _active_token_expander()(conn, [word])
+                resolved.append((word, word if aliased else job))
+            elif spaced and (len(words) == 1 or not (stem or any_counts.get(word, 0))):
+                resolved.append((word, spaced))
+                if len(words) > 1:
+                    # 성과평가 제도 설계: one unit has 성과 평가 side by side, 인사평가 is about both.
+                    resolved.extend((word, half) for half in spaced.split() if len(half) > 1 and half not in _NCS_SEARCH_GENERIC_TOKENS)
+            elif (managed := in_scope(lexicon.managed_job(word))) and not _active_token_expander()(conn, [word]):
+                resolved.append((word, managed))
+            elif stem and not name_counts.get(word, 0) and (
+                has_plain_word and is_particle_form(word)
+                or len(words) == 1 and name_counts.get(stem, 0) and lexicon.has_word(stem)
+                and _NCS_SEARCH_SUBJECT_PARTICLE.fullmatch(word[len(stem) :])
+            ):
+                # 급여의 is in no unit, 교육의 and 비서가 only in definitions: the names have the noun.
+                resolved.append((word, stem))
+            elif stem or any_counts.get(word, 0):
                 resolved.append((word, word))
             else:
                 unresolved.append(word)
@@ -1040,10 +1342,29 @@ def _select_ncs_search_unit_terms(
             continue
         resolved.append((word, term))
 
+    leading = {
+        word: base[:2]
+        for word in unresolved
+        for base in [stems_by_word[word][0] if stems_by_word[word] else word]
+        if _NCS_SEARCH_TRISYLLABLE.fullmatch(base)
+        and not _NCS_SEARCH_JOINED_VERB.fullmatch(base)
+        and base[:2] not in _NCS_SEARCH_GENERIC_TOKENS
+        and base[:2] not in _NCS_SEARCH_LONG_QUERY_STOPWORDS
+    }
+    if leading:
+        _, _, leading_counts = _ncs_search_unit_term_counts(
+            conn, list(leading.values()), classification_filter, normalized=normalized, counted=counted,
+        )
+        leading = {
+            word: piece for word, piece in leading.items()
+            if leading_counts.get(piece, 0) and lexicon.stands_alone(piece)
+        }
+        resolved.extend(leading.items())
+        unresolved = [word for word in unresolved if word not in leading]
     if unresolved:
         corrections = _ncs_search_unit_typo_terms(
             conn, unresolved, stems_by_word, classification_filter, normalized=normalized,
-            context_words=words,
+            context_words=words, counted=counted,
         )
         resolved.extend(corrections.items())
         unresolved = [word for word in unresolved if word not in corrections]
@@ -1064,6 +1385,7 @@ def _select_ncs_search_unit_terms(
             [piece for pieces in pieces_by_word.values() for piece in pieces],
             classification_filter,
             normalized=normalized,
+            counted=counted,
         )
         for word in unresolved:
             base = base_by_word[word]
@@ -1085,14 +1407,26 @@ def _select_ncs_search_unit_terms(
                     if piece_counts.get(piece, 0)
                     and piece.casefold() not in _NCS_SEARCH_GENERIC_TOKENS
                 ]
-                head = next((piece for piece in present if base.endswith(piece)), None)
+                head = next(
+                    (
+                        piece for piece in present
+                        if base.endswith(piece)
+                        and (not _NCS_SEARCH_TRISYLLABLE.fullmatch(base) or base[0] in _NCS_SEARCH_NOUN_PREFIXES)
+                    ),
+                    None,
+                )
                 modifier = (
                     next((piece for piece in present if base.startswith(piece)), None)
                     if long_query else None
                 )
                 piece = head or modifier
+            halves = lexicon.two_words(word, base) if not piece and 1 < len(words) and not long_query else None
+            halves = [half for half in halves or () if half not in _NCS_SEARCH_GENERIC_TOKENS and in_scope(half)]
             if piece:
                 resolved.append((word, piece))
+            elif halves:
+                # 신규채용 서류 심사, 임금체계 개편: as one word it is in no official text, and no unit here is named by its end.
+                resolved.extend((word, half) for half in halves)
             elif not long_query:
                 # Nothing better is known; keep the caller's token.
                 resolved.append((word, word))
@@ -1120,7 +1454,7 @@ def _select_ncs_search_unit_terms(
         uncounted = [term for term in terms if term not in any_counts]
         if uncounted:
             _, extra_names, extra_any = _ncs_search_unit_term_counts(
-                conn, uncounted, classification_filter, normalized=normalized,
+                conn, uncounted, classification_filter, normalized=normalized, counted=counted,
             )
             name_counts.update(extra_names)
             any_counts.update(extra_any)
@@ -1143,13 +1477,71 @@ def _select_ncs_search_unit_terms(
         return [], {}, []
     evidence_words = [
         stems_by_word[word][0] if stems_by_word[word] else word
-        for word in unresolved
+        for word in sorted((*leading, *unresolved), key=order.__getitem__)
     ]
     evidence_words = [
         word for word in dict.fromkeys(evidence_words)
         if word not in terms and len(word) > 1
     ]
     return terms, trace, evidence_words
+
+
+def _ncs_search_words_absent_from_units(
+    conn: Any,
+    phrase: str,
+    fallback_tokens: list[str],
+    classification_filter: dict[str, str],
+    *,
+    normalized: bool | str,
+    counted: dict[str, tuple[int, int]] | None = None,
+) -> tuple[dict[str, list[str]], bool, int]:
+    """Query words found in no unit name, definition, or classification name, with their stems.
+
+    Also whether names and definitions lack every specific word of a short
+    query, and the corpus size.  A word naming a classification already
+    matches the units under it.
+    """
+    words = phrase.split()
+    long_query = len(words) > _NCS_SEARCH_FALLBACK_TOKEN_BOUND
+    words = [
+        word
+        for word in dict.fromkeys(words if long_query else fallback_tokens)
+        if len(normalize_search_text(word)) > 1
+        and word.casefold() not in _NCS_SEARCH_GENERIC_TOKENS
+        and word.casefold() not in _NCS_SEARCH_LONG_QUERY_STOPWORDS
+        and not (long_query and word.endswith(_NCS_SEARCH_PREDICATE_FINALS))
+    ]
+    spellings = {
+        word: sorted({word, *_ncs_search_term_stems(word)}, key=len, reverse=True) for word in words
+    }
+    total, _, counts = _ncs_search_unit_term_counts(
+        conn, [term for terms in spellings.values() for term in terms],
+        classification_filter, normalized=normalized, counted=counted,
+    )
+    absent = {
+        word: terms for word, terms in spellings.items()
+        if not any(counts.get(term, 0) for term in terms)
+    }
+    leads = not long_query and len(absent) == len(spellings)
+    if absent:
+        scope_clause, scope_params = _ncs_classification_filter_sql(
+            classification_filter, normalized=normalized,
+        )
+        named = {
+            word
+            for row in conn.execute(
+                "SELECT c.major_name, c.middle_name, c.small_name, c.sub_name FROM classifications c "
+                f"WHERE {scope_clause or '1 = 1'}",
+                scope_params,
+            )
+            for name in row
+            for word in _NCS_SEARCH_LEXICON_WORD(_ncs_search_lexicon_text(name))
+        }
+        absent = {
+            word: terms for word, terms in absent.items()
+            if not any(name.startswith(_ncs_search_lexicon_text(term)) for name in named for term in terms)
+        }
+    return absent, leads, total
 
 
 def _ncs_search_boundary_match(value: Any, needle: Any) -> int:
@@ -1163,9 +1555,9 @@ def _ncs_search_boundary_match(value: Any, needle: Any) -> int:
     The helper is deliberately small and deterministic so it can be registered
     as a SQLite UDF for every search connection and reused by Python metadata.
     """
-    normalized_value = _normalize_ncs_search_text(value).casefold()
-    normalized_needle = _normalize_ncs_search_text(needle).casefold()
-    return _ncs_search_boundary_match_normalized(normalized_value, normalized_needle)
+    return _ncs_search_boundary_match_normalized(
+        _folded_ncs_search_text(value), _folded_ncs_search_text(needle)
+    )
 
 
 def _ncs_search_boundary_match_normalized(value: Any, needle: Any) -> int:
@@ -2201,6 +2593,29 @@ def _apply_ncs_classification_filter_to_tiers(
     return filtered
 
 
+_SENTENCE_EVIDENCE_UNITS = 10
+_SENTENCE_FEW_LEADS = 10
+
+
+def _ncs_search_tiers_within_units(
+    tiers: list[tuple[int, str, dict[str, Any], str, str]], unit_codes: list[str],
+) -> list[tuple[int, str, dict[str, Any], str, str]]:
+    """Take the loosely matching elements, criteria and KSA of a sentence from the units it found.
+
+    Read from every unit, they are rows that share one everyday word with the question.  Rows that
+    hold the whole phrase or every word still come from anywhere.
+    """
+    if not unit_codes:
+        return tiers
+    names = {f"sentence_unit_{i}": code for i, code in enumerate(unit_codes[:_SENTENCE_EVIDENCE_UNITS])}
+    clause = f"ce.unit_code IN ({', '.join(f':{name}' for name in names)})"
+    return [
+        (tier, f"({where}) AND {clause}", {**params, **names}, score, meaningful) if tier >= 3
+        else (tier, where, params, score, meaningful)
+        for tier, where, params, score, meaningful in tiers
+    ]
+
+
 def _ncs_search_intent_expansions(phrase: str) -> list[str]:
     """Return deduplicated official terms for strong practitioner-language hints."""
     normalized_phrase = phrase.casefold()
@@ -2239,6 +2654,135 @@ def _ncs_search_has_exact_unit_name(
         + (f" AND {clause}" if clause else "") + " LIMIT 1",
         params,
     ).fetchone() is not None
+
+
+_NCS_SEARCH_UNIT_CODE = re.compile(r"(?<![0-9A-Za-z_])\d{10}(?:_\d{2}[vV]\d+)?(?![0-9A-Za-z_])")
+
+
+# 0201010103_23v4 빼고 문서작성 교육, 노무 말고 인사: what stands before is not wanted. Normalized text has a space for the _.
+_NCS_SEARCH_SET_ASIDE = re.compile(
+    r"^.{1,80}?말고\s+(?:다른\s+)?(?=\S)"
+    r"|(?<![0-9A-Za-z_])\d{10}(?:[_\s]\d{2}[vV]\d+)?\s*(?:은|는|을|를)?\s*(?:빼고|제외하고|아니고|대신에?)\s+(?=\S)"
+)
+
+
+def _ncs_search_is_unit_code(conn: Any, query: str) -> bool:
+    """A whole unit code in whatever form the data has it; nobody's criteria need reading for one."""
+    code = str(query or "").strip()
+    return bool(re.fullmatch(r"\w*[_0-9]\w*", code)) and conn.execute(
+        "SELECT 1 FROM competency_units WHERE unit_code = :code", {"code": code}
+    ).fetchone() is not None
+
+
+def _ncs_search_resolved_phrase(phrase: str, resolved: dict[str, str]) -> str:
+    """A short phrase with 급여의, 인사업무 and 회의운영 written as 급여, 인사 and 회의 운영."""
+    words = phrase.split()
+    if len(words) > _NCS_SEARCH_FALLBACK_TOKEN_BOUND:
+        return phrase
+
+    def same_word(word: str, term: str) -> bool:
+        framed = _NCS_SEARCH_ATTACHED_FRAMING.fullmatch(word)
+        titled = _NCS_SEARCH_PERSON_TITLE.fullmatch(word)
+        return (
+            term.replace(" ", "") == word
+            or bool(framed) and framed.group(1) == term
+            or term in _candidate_ncs_search_expansion_bases(word)
+            or bool(titled) and word == words[-1] and (term.endswith(titled.group(1)) or titled.group(1).endswith(term))
+            or len(words) == 1 and word.startswith(term) and bool(_NCS_SEARCH_SUBJECT_PARTICLE.fullmatch(word[len(term) :]))
+            or word.startswith(term) and bool(_NCS_SEARCH_NOUN_PARTICLE.fullmatch(word[len(term):]))
+        )
+
+    return " ".join(
+        resolved[word] if word in resolved and same_word(word, resolved[word]) else word for word in words
+    )
+
+
+# A 소분류, 세분류, or unit number and nothing else.
+_NCS_SEARCH_CODE_ONLY = re.compile(r"\d{6}|\d{8}|\d{10}(?:_\d{2}[vV]\d+)?")
+
+
+# As a search word 양식 found fish farms (혼합 양식) for 근로계약서 양식, and 방법 found 장례 방법 상담.
+_NCS_SEARCH_WANTED_WORD = re.compile(r"\s(?:(?:직무\s?|핵심\s?)?(?:역량|능력)|지식|태도|자질|소양|방법|절차|요령|순서|기준|규정|양식|서식|예시|사례|샘플|템플릿|매뉴얼|가이드|체크리스트)$")
+
+
+def _ncs_search_unit_request(conn: Any, phrase: str) -> str:
+    """급여 지급 방법 -> 급여 지급 for the unit search. 기업가치평가 방법 stays, a unit is named that way."""
+    wanted = _NCS_SEARCH_WANTED_WORD.search(phrase)
+    job = phrase[: wanted.start()] if wanted else ""
+    if len(job) < 2 or job.casefold() in _NCS_SEARCH_GENERIC_TOKENS or _ncs_search_unit_lexicon(conn).in_a_name(phrase):
+        return phrase
+    return job
+
+
+def _units_named_first(conn: Any, sentence: str, order: list[str], rows: dict[str, Any], one_word: int) -> list[str]:
+    lexicon = _ncs_search_unit_lexicon(conn)
+    words = re.sub(r"[^0-9A-Za-z가-힣·()/&_-]+", " ", sentence).split()
+    shortest = 1 if one_word else 2
+    for size in range(min(len(words), 9), shortest - 1, -1):
+        named = [
+            code for start in range(len(words) - size + 1) if lexicon.has_name(" ".join(words[start:start + size]))
+            for code in order if lexicon._name_key(rows[code]["unit_name_raw"] if "unit_name_raw" in rows[code].keys() else rows[code]["unit_name"]) == lexicon._name_key(" ".join(words[start:start + size]))
+        ]
+        if named:
+            return list(dict.fromkeys([*named, *order]))
+    return order
+
+
+def _ncs_search_unframed_phrase(conn: Any, phrase: str) -> str:
+    """The unit code or the job name a request asks for, without the words around it.
+
+    직무 names 직무분석 units and 업무 fills definitions, so leaving either in
+    returned those for any job.
+    """
+    phrase = _NCS_SEARCH_SET_ASIDE.sub("", phrase)
+    codes = list(dict.fromkeys(found.group() for found in _NCS_SEARCH_UNIT_CODE.finditer(phrase)))
+    if len(codes) > 1:
+        return " ".join(codes)
+    code = _NCS_SEARCH_UNIT_CODE.search(phrase)
+    if code and code.group() != phrase and conn.execute(
+        "SELECT 1 FROM competency_units WHERE unit_code = :code OR SUBSTR(unit_code, 1, 10) = :code LIMIT 1",
+        {"code": code.group()},
+    ).fetchone():
+        return code.group()
+    phrase = without_requester(phrase)
+    # 급여 담당자 교육 is a question for 급여 courses; 노사관계 교육훈련 without the person is a unit name.
+    subject = requested_subject(conn, phrase, also=TRAINING_REQUEST_WORD_RE if _NCS_SEARCH_STAFF_TRAINING.search(phrase) else None)
+    if len(phrase.split()) > _NCS_SEARCH_FALLBACK_TOKEN_BOUND >= len(subject.split()) and any(
+        word.casefold() in _NCS_SEARCH_LONG_QUERY_STOPWORDS for word in subject.split()
+    ):
+        # 올해 공고 게시 업무 관련: a long question drops 올해 as well, a short one would look for it.
+        return phrase
+    return job_of_department(conn, subject)
+
+
+def job_of_department(conn: Any, phrase: str) -> str:
+    """시설관리팀 신입 -> 시설관리, when official text knows the job and no unit is named after the team (잠수팀)."""
+    words = phrase.split()
+    departments = {word: _NCS_SEARCH_TEAM.fullmatch(word) for word in words}
+    if len(words) == 1 and not departments[phrase]:
+        departments[phrase] = _NCS_SEARCH_OFFICE.fullmatch(phrase)
+    if not any(departments.values()):
+        return phrase
+    lexicon = _ncs_search_unit_lexicon(conn)
+
+    def job(word: str) -> str:
+        named = departments[word]
+        # 평가팀 구성과 현장 확인 in a description is a team units write about, not somebody's department.
+        if not named or lexicon.counts(word)[len(words) > _NCS_SEARCH_FALLBACK_TOKEN_BOUND]:
+            return word
+        known = lexicon.counts(named[1])[1] or lexicon.managed_job(named[1]) or lexicon.two_words(named[1])
+        return named[1] if known else word
+
+    return " ".join(job(word) for word in words if word not in _NCS_SEARCH_NEWCOMERS)
+
+
+def requested_subject(conn: Any, text: str, *, also: re.Pattern[str] | None = None) -> str:
+    """The longest official unit name a request starts with, or what its framing leaves (출국 업무, 시설관리)."""
+    subjects = request_subjects(text, also=also)
+    if not subjects:
+        return text
+    lexicon = _ncs_search_unit_lexicon(conn)
+    return next((subject for subject in (text, *subjects) if lexicon.has_name(subject)), subjects[-1])
 
 
 def _escape_ncs_search_like(value: str) -> str:
@@ -3270,6 +3814,9 @@ def _compact_fts_tiers(
     """
     filtered = []
     for match_tier, where_clause, params, score_clause, meaningful_clause in tiers:
+        if "sentence_unit_0" in params:  # A few units: their rows come through the element index.
+            filtered.append((match_tier, where_clause, params, score_clause, meaningful_clause))
+            continue
         bind_names = set(_KSA_FTS_BIND_PATTERN.findall(where_clause))
         anchors = {name: anchor_for(params.get(name)) for name in bind_names}
         fts_match = ""
@@ -3573,6 +4120,8 @@ def search_ncs(
     classification_filter: dict[str, Any] | None = None,
     context_text: str | None = None,
     job_scope: str | None = None,
+    *,
+    first_unit_tier: int = 0,
 ) -> dict[str, Any]:
     """Search NCS evidence with phrase, token-AND, and token-OR fallback."""
     max_rows = _required_runtime_helper("clamp_limit", _CLAMP_LIMIT)(limit)
@@ -3647,6 +4196,11 @@ def search_ncs(
     phrase_matches: dict[str, practitioner_phrases.PhraseMatch] = {}
     phrase_added_candidates = 0
     unit_rerank_limit = _NCS_SEARCH_UNIT_RERANK_WINDOW
+    unit_task_added: set[str] = set()
+    unit_sentence_order: list[str] = []
+    unit_piece_order: list[str] = []
+    unit_piece_hints = False
+    unit_piece_added: set[str] = set()
     search_context: dict[str, Any]
     with _required_runtime_helper("open_db", _OPEN_DB_FACTORY)() as conn:
         _register_ncs_search_udfs(conn)
@@ -3658,6 +4212,12 @@ def search_ncs(
             classification_filter=classification_filter,
         )
         normalized_search = _normalized_search_storage(conn)
+        literal_phrase = phrase
+        phrase = _ncs_search_unframed_phrase(conn, phrase)
+        if phrase != literal_phrase:
+            query_tokens = phrase.split()[:_NCS_SEARCH_FALLBACK_TOKEN_BOUND]
+            fallback_tokens = [token for token in query_tokens if len(token) > 1]
+            joined_compound = _ncs_search_joined_compound_phrase(phrase, fallback_tokens)
         if (
             "unit" in requested_types
             and intent_expansions
@@ -3680,19 +4240,106 @@ def search_ncs(
         # sentences keep their specific terms instead of the first four raw
         # words, and absent closed compounds fall back to their head noun.
         # Element, criterion, and KSA search keep the original tokens.
-        unit_terms = list(fallback_tokens)
+        unit_request, unit_tokens = phrase, fallback_tokens
+        if "unit" in requested_types:
+            unit_request = _ncs_search_unit_request(conn, phrase)
+            if len(unit_request.split()) > _NCS_SEARCH_FALLBACK_TOKEN_BOUND:
+                # 조직문화 담당자예요. 핵심가치를 행동 기준으로 바꾸는 작업은...: a description in everyday
+                # words may never name the job, and who is asking did.
+                unit_request = f"{unit_request} {requester_job(literal_phrase)}".rstrip()
+            if unit_request != phrase:
+                unit_tokens = [
+                    token for token in unit_request.split()[:_NCS_SEARCH_FALLBACK_TOKEN_BOUND] if len(token) > 1
+                ]
+        unit_terms = list(unit_tokens)
         unit_term_trace: dict[str, str] = {}
         unit_evidence_words: list[str] = []
+        unit_counts: dict[str, tuple[int, int]] = {}
         if "unit" in requested_types:
             selected_terms, unit_term_trace, unit_evidence_words = _select_ncs_search_unit_terms(
                 conn,
-                phrase,
-                fallback_tokens,
+                unit_request,
+                unit_tokens,
                 normalized_classification_filter,
                 normalized=normalized_search,
+                counted=unit_counts,
             )
             if selected_terms:
                 unit_terms = selected_terms
+        unit_phrase = _ncs_search_resolved_phrase(unit_request, unit_term_trace)
+        if unit_phrase != phrase:
+            if len(unit_request.split()) == 1:
+                # 자료관리 is all of 자료 관리: search it like that phrase, joined names included.
+                unit_terms = unit_phrase.split()[:_NCS_SEARCH_FALLBACK_TOKEN_BOUND]
+            joined_compound = _ncs_search_joined_compound_phrase(unit_phrase, unit_terms)
+            if len(phrase.split()) == 1 and _NCS_SEARCH_PERSON_TITLE.fullmatch(phrase):
+                intent_expansions = []  # 경비원 alone means the whole job, not the unit about its customers
+            intent_expansions = intent_expansions or _ncs_search_intent_expansions(unit_phrase)
+        unit_task_evidence: dict[str, task_evidence.TaskEvidence] = {}
+        unit_context_terms: list[str] = []
+        unit_absent_count = 0
+        unit_evidence_leads = False
+        unit_cut_terms: set[str] = set()
+        # No criterion or KSA quotes an NCS code, and reading all of them for one
+        # took close to a minute on a cold disk.
+        is_code = bool(phrase) and all(_NCS_SEARCH_CODE_ONLY.fullmatch(word) for word in phrase.split())
+        leaf_types = () if is_code else requested_types
+        if "unit" in requested_types and not is_code and not _ncs_search_is_unit_code(conn, query):
+            absent_words, unit_evidence_leads, unit_total = _ncs_search_words_absent_from_units(
+                conn, unit_phrase,
+                [word for word in unit_phrase.split()[:_NCS_SEARCH_FALLBACK_TOKEN_BOUND] if len(word) > 1],
+                normalized_classification_filter,
+                normalized=normalized_search,
+                counted=unit_counts,
+            )
+            short_query = len(unit_phrase.split()) <= _NCS_SEARCH_FALLBACK_TOKEN_BOUND
+            if absent_words and short_query:
+                unit_absent_count = len(absent_words)
+                resolved_words = unit_term_trace or {term: term for term in unit_terms}
+                unit_context_terms = [
+                    term for word, term in resolved_words.items()
+                    if word not in absent_words and term.casefold() not in _NCS_SEARCH_GENERIC_TOKENS
+                ]
+                scope_clause, scope_params = _ncs_classification_filter_sql(
+                    normalized_classification_filter, normalized=normalized_search,
+                )
+                unit_task_evidence, evidenced_words = task_evidence.find_units(
+                    conn,
+                    absent_words,
+                    _ncs_search_token_idf_weights(
+                        conn,
+                        unit_context_terms,
+                        normalized_classification_filter,
+                        normalized=normalized_search,
+                    ),
+                    unit_total=unit_total,
+                    column_for=lambda column: _ncs_search_column(column, normalized_search),
+                    boundary_match=_ncs_search_boundary_match,
+                    prefix_indexed=_compact_lexical_prefix_available(conn, normalized_search),
+                    classification_join=classification_join,
+                    scope_clause=scope_clause,
+                    scope_params=scope_params,
+                )
+                for word in evidenced_words.intersection(unit_term_trace):
+                    term = unit_term_trace[word]
+                    if term.replace(" ", "") not in word and sum(word in row.words for row in unit_task_evidence.values()) > 1:
+                        # 고령화 is a word of several units' criteria and KSA, not a misspelt 고형화.
+                        del unit_term_trace[word]
+                        unit_terms = [word if token == term else token for token in unit_terms]
+                if short_query:
+                    unit_cut_terms = {
+                        term for word, term in unit_term_trace.items()
+                        if word in evidenced_words and term != word
+                    }
+        second_half = ""
+        if (
+            "unit" in requested_types and len(unit_request.split()) == 1 and unit_phrase == unit_request
+            and not unit_task_evidence and not token_expansions
+        ):
+            # 급여명세서 is in no official text: read it like 급여 명세서, not as its last half (온실가스 … 명세서 작성).
+            halves = _ncs_search_unit_lexicon(conn).two_words(unit_request, *_ncs_search_term_stems(unit_request))
+            if halves:
+                unit_terms, unit_term_trace, second_half = list(halves), {unit_request: " ".join(halves)}, halves[1]
         unit_base_expansions = (
             token_expansions
             if unit_terms == fallback_tokens
@@ -3733,6 +4380,9 @@ def search_ncs(
                 normalized=normalized_search,
             ) if "unit" in requested_types else {}
         )
+        if second_half:
+            # Of 9,403 such words in criteria and KSA, the unit is named after the first half in 7,103.
+            token_weights[second_half] = token_weights.get(second_half, 1.0) * 0.5
         if "unit" in requested_types:
             columns = (
                 "cu.unit_code",
@@ -3755,7 +4405,7 @@ def search_ncs(
             )
             tiers = _active_tier_predicates()(
                 columns,
-                phrase,
+                unit_phrase,
                 unit_terms,
                 unit_base_expansions,
                 compound_subphrase_expansions=unit_compound_expansions,
@@ -3763,6 +4413,16 @@ def search_ncs(
                 token_weights=token_weights,
                 **tier_options,
             )
+            if unit_cut_terms:
+                # 보험 in 금융·보험 is not the 사회보험 the caller typed. Once the official
+                # task wording has the whole word, a piece of it may rank a unit but
+                # does not make an all-words match.
+                tiers = [tier for tier in tiers if tier[0] not in (1, 2)]
+            is_sentence = not is_code and len(unit_phrase.split()) > _NCS_SEARCH_FALLBACK_TOKEN_BOUND
+            if is_sentence and len(unit_terms) * 3 < len(unit_phrase.split()):
+                # The words kept of this sentence are a small part of it: a unit with all of those
+                # (새, 프로그램) is no all-words match, and the whole sentence ranks the units.
+                tiers = [tier for tier in tiers if tier[0] not in (1, 2)]
             tiers = _prepend_ncs_search_intent_tier(
                 tiers,
                 columns=columns,
@@ -3791,7 +4451,9 @@ def search_ncs(
                 unit_order_column(f"c.{field}")
                 for field in ("major_name", "middle_name", "small_name", "sub_name")
             )
-            order_phrase = normalize_search_text(phrase)
+            order_phrase = normalize_search_text(
+                " ".join(unit_term_trace.get(word, word) for word in phrase.split())
+            )
             order_joined_compound = normalize_search_text(joined_compound)
             unit_select_sql = """
                 WITH alias_search AS (
@@ -3819,6 +4481,8 @@ def search_ncs(
                 FROM competency_units cu
                 {classification_join}
                 LEFT JOIN alias_search aliases ON aliases.unit_code = cu.unit_code"""
+            if first_unit_tier:
+                tiers = [tier for tier in tiers if tier[0] >= first_unit_tier]
             rows = _active_tier_executor()(
                 conn,
                 unit_select_sql + f"""
@@ -3869,7 +4533,53 @@ def search_ncs(
                 },
             )
             selected_unit_tier = min((int(row["match_tier"]) for row in rows), default=None)
+            piece_order: list[str] = []
+            # 세금계산서 anywhere in a sentence used to answer with its one alias unit and nothing else.
+            # A phrase match is an official name or definition pasted whole, and needs no company.
+            few_lead = is_sentence and selected_unit_tier in (-1, 1, 2) and len(rows) < _SENTENCE_FEW_LEADS
             if (
+                is_sentence and selected_unit_tier in (None, 3) or few_lead
+                or selected_unit_tier == 3 and not is_code and len(unit_phrase.split()) > 2
+            ):
+                scope_clause, scope_params = _ncs_classification_filter_sql(
+                    normalized_classification_filter, normalized=normalized_search,
+                )
+                piece_order, unit_piece_hints = _ncs_search_sentence_order(
+                    conn, literal_phrase, classification_join=classification_join,
+                    scope_clause=scope_clause, scope_params=scope_params,
+                )
+                piece_rows = {row["unit_code"]: row for row in rows if int(row["match_tier"]) == 3}
+                missing = [code for code in piece_order if code not in piece_rows]
+                if missing:
+                    bindings = {f"piece_unit_{i}": code for i, code in enumerate(missing)}
+                    piece_rows.update(
+                        (row["unit_code"], row) for row in conn.execute(
+                            unit_select_sql
+                            + f" WHERE cu.unit_code IN ({', '.join(f':{key}' for key in bindings)})",
+                            {"match_tier": 3, **bindings},
+                        )
+                    )
+                piece_order = [code for code in dict.fromkeys(piece_order) if code in piece_rows]
+            if few_lead and piece_order:
+                # All words of the sentence in one unit lead. An alias is a hint from one word:
+                # the unit nearest to the whole sentence goes before it.
+                first = 1 if selected_unit_tier == -1 else 0
+                by_code = {**piece_rows, **{row["unit_code"]: row for row in rows}}
+                unit_sentence_order = list(dict.fromkeys(
+                    [*piece_order[:first], *(row["unit_code"] for row in rows), *piece_order[first:]]
+                ))
+                unit_piece_added = {code for code in missing if code in piece_rows}
+                rows = [by_code[code] for code in unit_sentence_order]
+            elif is_sentence and piece_order:
+                selected_unit_tier = 3
+                piece_order = _units_named_first(conn, literal_phrase, piece_order, piece_rows, 0)
+                unit_sentence_order = piece_order
+                unit_piece_added = {code for code in missing if code in piece_rows}
+                # The sentence order leads; the lexical rows it does not hold keep their order behind it.
+                rows = [piece_rows[code] for code in piece_order] + [
+                    row for row in rows if row["unit_code"] not in set(piece_order)
+                ]
+            elif (
                 selected_unit_tier == 3
                 and len(phrase.split()) > _NCS_SEARCH_FALLBACK_TOKEN_BOUND
                 and practitioner_phrases.has_phrase_table(conn)
@@ -3915,6 +4625,39 @@ def search_ncs(
                     rows[unit_rerank_limit:unit_rerank_limit] = additions
                     phrase_added_candidates = len(additions)
                     unit_rerank_limit += phrase_added_candidates
+            if unit_task_evidence and selected_unit_tier in (None, 3) and not unit_sentence_order:
+                selected_unit_tier = 3
+                extra_codes = task_evidence.additional_unit_codes(
+                    unit_task_evidence, {row["unit_code"] for row in rows},
+                )
+                # The strongest ones are ranked with the lexical window.  The rest
+                # end the list, where only a page past every lexical row reads them.
+                extra_codes = extra_codes[:max(
+                    task_evidence.MAX_RANKED_CANDIDATES, unit_candidate_limit - len(rows),
+                )]
+                if extra_codes:
+                    bindings = {f"task_unit_{i}": code for i, code in enumerate(extra_codes)}
+                    by_code = {
+                        row["unit_code"]: row
+                        for row in conn.execute(
+                            unit_select_sql
+                            + f" WHERE cu.unit_code IN ({', '.join(f':{key}' for key in bindings)})",
+                            {"match_tier": 3, **bindings},
+                        )
+                    }
+                    additions = [by_code[code] for code in extra_codes if code in by_code]
+                    ranked = additions[:task_evidence.MAX_RANKED_CANDIDATES]
+                    lexical_or_rows = sum(int(row["match_tier"]) == 3 for row in rows)
+                    rows[unit_rerank_limit:unit_rerank_limit] = ranked
+                    unit_rerank_limit = min(unit_rerank_limit, lexical_or_rows) + len(ranked)
+                    rows.extend(additions[len(ranked):])
+                    unit_task_added = {row["unit_code"] for row in additions}
+            if piece_order and not unit_sentence_order:
+                unit_piece_order = piece_order
+                rows = [row for row in rows if int(row["match_tier"]) == 3 or row["unit_code"] not in set(piece_order)]
+                held = {row["unit_code"] for row in rows}
+                unit_piece_added = {code for code in piece_order if code not in held}
+                rows.extend(piece_rows[code] for code in piece_order if code in unit_piece_added)
             for row in rows:
                 raw_candidates["unit"].append(
                     {
@@ -3941,9 +4684,10 @@ def search_ncs(
                         },
                     }
                 )
-            if selected_unit_tier == 3:
+            if selected_unit_tier == 3 and not unit_sentence_order:
                 rerank_codes = [
-                    item["id"] for item in raw_candidates["unit"] if item["_match_tier"] == 3
+                    item["id"] for item in raw_candidates["unit"]
+                    if item["_match_tier"] == 3 and item["id"] not in unit_piece_added
                 ][:unit_rerank_limit]
                 unit_task_ksa_scores = _ncs_search_unit_task_ksa_scores(
                     conn,
@@ -3960,7 +4704,21 @@ def search_ncs(
                 for code in unit_task_ksa_scores.keys() & phrase_matches.keys():
                     unit_task_ksa_scores[code] += phrase_matches[code].score
 
-        if "element" in requested_types:
+        def leaf_source(table: str, alias: str) -> str:
+            if normalized_classification_filter:
+                # A classification keeps a few percent of the units.  Their rows come through the
+                # element index; reading the whole table for them took five times as long.
+                return (
+                    f"competency_units cu {classification_join} "
+                    "CROSS JOIN competency_elements ce ON ce.unit_code = cu.unit_code "
+                    f"CROSS JOIN {table} {alias} ON {alias}.element_id = ce.element_id"
+                )
+            return (
+                f"{table} {alias} JOIN competency_elements ce ON ce.element_id = {alias}.element_id "
+                f"JOIN competency_units cu ON cu.unit_code = ce.unit_code {classification_join}"
+            )
+
+        if "element" in leaf_types:
             columns = ("ce.element_name_raw",)
             tiers = _active_tier_predicates()(
                 columns,
@@ -3975,6 +4733,7 @@ def search_ncs(
                 normalized_classification_filter,
                 normalized=normalized_search,
             )
+            tiers = _ncs_search_tiers_within_units(tiers, unit_sentence_order)
             rows = _active_tier_executor()(
                 conn,
                 """
@@ -4011,7 +4770,7 @@ def search_ncs(
                     }
                 )
 
-        if "criteria" in requested_types:
+        if "criteria" in leaf_types:
             columns = ("pc.criteria_text_raw", "pc.criteria_text_refined")
             tiers = _active_tier_predicates()(
                 columns,
@@ -4029,6 +4788,7 @@ def search_ncs(
                 normalized_classification_filter,
                 normalized=normalized_search,
             )
+            tiers = _ncs_search_tiers_within_units(tiers, unit_sentence_order)
             if lexical_prefix_available:
                 tiers = _compact_lexical_prefix_tiers(tiers, "criteria")
             rows = _active_tier_executor()(
@@ -4041,10 +4801,7 @@ def search_ncs(
                        c.small_code, c.small_name,
                        c.sub_code, c.sub_name, c.duty_order,
                        :match_tier AS match_tier
-                FROM performance_criteria pc
-                JOIN competency_elements ce ON ce.element_id = pc.element_id
-                JOIN competency_units cu ON cu.unit_code = ce.unit_code
-                """ + classification_join + """
+                FROM """ + leaf_source("performance_criteria", "pc") + """
                 WHERE {where_clause}{fallback_filter_clause}
                 ORDER BY {fallback_order_clause} pc.criteria_id
                 LIMIT :candidate_limit
@@ -4071,7 +4828,7 @@ def search_ncs(
                     }
                 )
 
-        if "ksa" in requested_types:
+        if "ksa" in leaf_types:
             columns = ("ki.ksa_text_raw", "ki.ksa_text_refined")
             tiers = _active_tier_predicates()(
                 columns,
@@ -4089,6 +4846,7 @@ def search_ncs(
                 normalized_classification_filter,
                 normalized=normalized_search,
             )
+            tiers = _ncs_search_tiers_within_units(tiers, unit_sentence_order)
             if lexical_prefix_available:
                 tiers = _compact_lexical_prefix_tiers(tiers, "ksa")
             elif _compact_ksa_search_fts_available(conn, normalized_search):
@@ -4103,10 +4861,7 @@ def search_ncs(
                        c.small_code, c.small_name,
                        c.sub_code, c.sub_name, c.duty_order,
                        :match_tier AS match_tier
-                FROM ksa_items ki
-                JOIN competency_elements ce ON ce.element_id = ki.element_id
-                JOIN competency_units cu ON cu.unit_code = ce.unit_code
-                """ + classification_join + """
+                FROM """ + leaf_source("ksa_items", "ki") + """
                 WHERE {where_clause}{fallback_filter_clause}
                 ORDER BY {fallback_order_clause} ki.ksa_id
                 LIMIT :candidate_limit
@@ -4184,19 +4939,68 @@ def search_ncs(
     candidates_by_type = {item_type: list(rows) for item_type, rows in raw_candidates.items()}
     if selected_tier_by_type.get("unit") == 3 and unit_task_ksa_scores:
         unit_or_candidates = [
-            item for item in candidates_by_type["unit"] if item["_match_tier"] == 3
+            item for item in candidates_by_type["unit"]
+            if item["_match_tier"] == 3 and item["id"] not in unit_piece_added
         ]
-        candidates_by_type["unit"] = _rerank_ncs_unit_task_ksa_candidates(
-            unit_or_candidates[:unit_rerank_limit],
-            unit_task_ksa_scores,
-            unit_terms,
-            unit_base_expansions,
-            token_weights,
-            compound_subphrase_expansions=unit_compound_expansions,
-            normalized=normalized_search,
-            joint_scores=unit_task_ksa_joint_scores,
-            joint_matches=unit_task_ksa_joint_matches,
-        ) + unit_or_candidates[unit_rerank_limit:] + [
+
+        def reranked(
+            candidates: list[dict[str, Any]], scores: dict[str, float], weights: dict[str, float]
+        ) -> list[dict[str, Any]]:
+            return _rerank_ncs_unit_task_ksa_candidates(
+                candidates,
+                scores,
+                unit_terms,
+                unit_base_expansions,
+                weights,
+                compound_subphrase_expansions=unit_compound_expansions,
+                normalized=normalized_search,
+                joint_scores=unit_task_ksa_joint_scores,
+                joint_matches=unit_task_ksa_joint_matches,
+            )
+
+        unit_window = unit_or_candidates[:unit_rerank_limit]
+        if unit_task_evidence and unit_evidence_leads:
+            unit_ranked = reranked(
+                unit_window,
+                {
+                    code: score + (unit_task_evidence[code].score if code in unit_task_evidence else 0.0)
+                    for code, score in unit_task_ksa_scores.items()
+                },
+                {
+                    term: weight * (0.5 if term in unit_cut_terms else 1.0)
+                    for term, weight in token_weights.items()
+                },
+            )
+        else:
+            # A specific word of the query is in some unit's name or definition:
+            # that order stands, and units found by task wording follow it.
+            unit_ranked = reranked(
+                [item for item in unit_window if item["id"] not in unit_task_added],
+                unit_task_ksa_scores,
+                token_weights,
+            ) + [item for item in unit_window if item["id"] in unit_task_added]
+
+            def by_task_wording(item: dict[str, Any]) -> tuple[int, float]:
+                # 성과급 지급: a criterion with both words says more than a unit name with 지급 alone.
+                evidence = unit_task_evidence.get(item["id"])
+                if evidence is None:
+                    return 2, 0.0
+                if unit_context_terms and len(evidence.words) == unit_absent_count and all(
+                    _ncs_search_boundary_match(item["text"], term) for term in unit_context_terms
+                ):
+                    return 0, 0.0  # 인사평가 이의신청: the unit's name has one word, its criteria the other
+                return (1, -evidence.score) if evidence.whole else (2, 0.0)
+
+            if len(phrase.split()) <= _NCS_SEARCH_FALLBACK_TOKEN_BOUND:
+                unit_ranked.sort(key=by_task_wording)
+        if unit_piece_order:
+            by_code = {item["id"]: item for item in (*candidates_by_type["unit"], *unit_ranked)}
+            unit_ranked = [
+                by_code[code] for code in sentence_match.fused([item["id"] for item in unit_ranked], unit_piece_order)
+            ]
+        candidates_by_type["unit"] = unit_ranked + [
+            item for item in unit_or_candidates[unit_rerank_limit:] if item["id"] not in set(unit_piece_order)
+        ] + [
             item for item in candidates_by_type["unit"] if item["_match_tier"] == 4
         ]
     if search_context.get("status") == "not_provided":
@@ -4258,7 +5062,9 @@ def search_ncs(
         selected_tier = selected_tier_by_type[item_type]
         # Phrase admissions are appended after the lexical fetch; the sentinel
         # compares only what the lexical query returned against its limit.
-        lexical_fetched = len(fetched) - (phrase_added_candidates if item_type == "unit" else 0)
+        lexical_fetched = len(fetched) - (
+            phrase_added_candidates + len(unit_task_added) + len(unit_piece_added) if item_type == "unit" else 0
+        )
         may_have_more_selected = bool(
             selected_tier is not None
             and lexical_fetched == (
@@ -4285,7 +5091,7 @@ def search_ncs(
         _ncs_search_match_metadata(
             item,
             query_tokens=unit_terms if item["type"] == "unit" else query_tokens,
-            phrase=phrase,
+            phrase=unit_phrase if item["type"] == "unit" else phrase,
             match_mode=_NCS_SEARCH_MATCH_MODES[item["_match_tier"]],
             token_expansions=item_token_expansions,
             compound_subphrase_expansions=(
@@ -4294,6 +5100,8 @@ def search_ncs(
             intent_expansions=intent_expansions,
             normalized=normalized_search,
         )
+        if item["type"] == "unit" and item["id"] in unit_task_evidence:
+            item["task_evidence_words"] = unit_task_evidence[item["id"]].words
         if item["type"] == "unit" and item["id"] in phrase_matches:
             item["practitioner_phrase_terms"] = phrase_matches[item["id"]].terms
     next_offset = page_end if page and any(has_more_by_type.values()) else None
@@ -4317,6 +5125,8 @@ def search_ncs(
             {"unit_query_terms": {"terms": unit_terms, "resolved_from": unit_term_trace}}
             if unit_term_trace else {}
         ),
+        **({"unit_query": unit_request} if unit_request != phrase else {}),
+        **({"unit_sentence_match": True} if unit_sentence_order else {}),
         "counts_by_type": counts_by_type,
         "has_more_by_type": has_more_by_type,
         "returned": len(page),
@@ -4329,12 +5139,14 @@ def search_ncs(
         ),
         "results": page,
     }
-    if phrase_matches:
+    if phrase_matches or unit_sentence_order and unit_piece_hints:
         result["practitioner_phrases"] = {
             "schema": "ncs_search_practitioner_phrases_v1",
             "applied": True,
-            "matched_units": len(phrase_matches),
-            "added_candidates": phrase_added_candidates,
+            **(
+                {"matched_units": len(phrase_matches), "added_candidates": phrase_added_candidates}
+                if phrase_matches else {"read_with": "unit_sentence_match"}
+            ),
             "weight": practitioner_phrases.PHRASE_WEIGHT,
             "review_status": "auto_generated",
             "note": "기계 생성 실무 표현으로 찾은 후보 힌트이며 NCS 공식 문구나 근거가 아님",
@@ -4347,3 +5159,61 @@ def search_ncs(
         next_offset=next_offset,
     )
     return result
+
+
+_NCS_SEARCH_FULL_MATCH_PAGE = 5
+
+
+def shorter_query(query: Any, classification_filter: dict[str, Any] | None = None) -> str:
+    """채용전형 설계 -> 채용: the longest start of a typed word that units of the same scope have."""
+    words = [word for word in normalize_search_text(str(query or "")).split() if re.fullmatch(r"[가-힣]{2,12}", word)]
+    pieces = [
+        word[:size] for word in words[:_NCS_SEARCH_UNIT_TERM_LIMIT] for size in range(len(word), 1, -1)
+        if word[:size] not in _NCS_SEARCH_GENERIC_TOKENS and word[:size] not in _NCS_SEARCH_LONG_QUERY_STOPWORDS
+    ]
+    if not pieces:
+        return ""
+    try:
+        with _required_runtime_helper("open_db", _OPEN_DB_FACTORY)() as conn:
+            _register_ncs_search_udfs(conn)
+            _, named, known = _ncs_search_unit_term_counts(
+                conn, list(dict.fromkeys(pieces)), _normalize_ncs_classification_filter(classification_filter),
+                normalized=_normalized_search_storage(conn),
+            )
+    except Exception:  # only a hint: the search has answered, and a failure here must not replace that answer
+        return ""
+    found = next((piece for counts in (named, known) for piece in pieces if counts.get(piece)), "")
+    return "" if found == " ".join(words) else found
+
+
+def partial_unit_matches(
+    result: dict[str, Any], classification_filter: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Units holding only some of the words, after a search that stopped at a few holding them all.
+
+    The strict tier answers alone, so one unit with every word (이러닝운영
+    교육과정관리) hid the closer ones (교육과정 운영) of the next tier.
+    """
+    found = {row["id"] for row in result.get("results") or [] if row.get("type") == "unit"}
+    terms = (result.get("unit_query_terms") or {}).get("terms") or result.get("query_tokens") or []
+    if (
+        not 0 < len(found) < _NCS_SEARCH_FULL_MATCH_PAGE or result.get("offset")
+        or (result.get("has_more_by_type") or {}).get("unit")  # the next page has more units with every word
+    ):
+        return []
+    if len(terms) == 1:
+        # 급여관리 is the name of a dairy unit; the payroll ones are called 급여지급 and 병원급여관리.
+        job = next(iter(_candidate_ncs_search_expansion_bases(str(terms[0]))), "")
+        if not job or job in _NCS_SEARCH_GENERIC_TOKENS or job in _NCS_SEARCH_LONG_QUERY_STOPWORDS:
+            return []
+        wider = search_ncs(job, scope="unit", limit=20, classification_filter=classification_filter)
+        partial = [{**row, "matched_terms": [job]} for row in wider["results"] if row["id"] not in found and job in str(row.get("text"))]
+        return partial[:_NCS_SEARCH_FULL_MATCH_PAGE - len(found)]
+    if not str((result.get("match_mode_by_type") or {}).get("unit")).endswith("token_and"):
+        return []
+    wider = search_ncs(
+        result["query"], scope="unit", limit=_NCS_SEARCH_FULL_MATCH_PAGE,
+        classification_filter=classification_filter, first_unit_tier=3,
+    )
+    partial = [row for row in wider["results"] if row["id"] not in found]
+    return partial[:_NCS_SEARCH_FULL_MATCH_PAGE - len(found)]

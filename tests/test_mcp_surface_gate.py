@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import sys
 import unittest
 from pathlib import Path
@@ -25,6 +26,17 @@ class SurfaceGateTests(unittest.TestCase):
         report = gate.run_gate()
         self.assertTrue(report["ok"], report["failed_checks"])
         self.assertEqual(report["schema"], gate.SCHEMA)
+
+    def test_every_parameter_says_what_goes_in_it(self) -> None:
+        # A client chooses a tool and its arguments from these texts alone.
+        checks = {check["id"]: check for check in gate.run_gate()["checks"]}
+        self.assertEqual(checks["parameter_descriptions"]["status"], "pass", checks["parameter_descriptions"])
+        tools = {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
+        mode = tools["ncs_analysis"].inputSchema["properties"]["mode"]["description"]
+        for value in server._ANALYSIS_MODE_LABELS:
+            self.assertIn(value, mode)
+        self.assertIn("ncs_search", tools["ncs_analysis"].description)
+        self.assertIn("recommend_training_for_task", tools["ncs_training"].description)
 
     def test_schema_shapes_weak_clients_mishandle_are_reported(self) -> None:
         schema = {

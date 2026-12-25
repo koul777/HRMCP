@@ -86,6 +86,10 @@ class UnitNameTypoIndex:
                     continue
                 if size < length and candidate not in self._words:
                     continue
+                if length == _MIN_LENGTH and candidate[0] != query[0]:
+                    # 휴직자 is not a misspelled 구직자: another first syllable
+                    # leaves too little of a three-syllable word in common.
+                    continue
                 if _one_edit(query, candidate):
                     candidates.add(candidate)
                     if len(candidates) > 1:

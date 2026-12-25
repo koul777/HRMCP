@@ -94,6 +94,9 @@ class PractitionerPhraseSearchTests(PhraseFixture):
     def setUp(self) -> None:
         super().setUp()
         self.enterContext(patch.object(server, "open_db", new=self._open_db))
+        # Questions this long are ranked by test_ncs_search_sentence_match's order. These tests are
+        # about the word tier, which still answers a long question with a short job name.
+        self.enterContext(patch.object(core, "_ncs_search_sentence_order", return_value=([], False)))
 
     def test_missing_table_preserves_full_response_and_sees_a_later_table(self) -> None:
         with patch.object(practitioner_phrases, "has_phrase_table", return_value=False):

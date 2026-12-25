@@ -85,6 +85,7 @@ SUMMARY_TRAINING_COURSE_FIELDS = (
     "ncs_cl_cd",
     "compe_unit_name",
     "compe_unit_level",
+    "ncs_subd_cdnm",
     "train_goal",
     "train_time",
     "meth_name",
@@ -172,6 +173,7 @@ def _clean(value: Any) -> str:
 
 _SCOPE_LOOKUP_STRIP = re.compile(r"[\W_]+", flags=re.UNICODE)
 _LIKE_SPECIAL_CHARS = re.compile(r"[%_\x00]")
+_NCS_UNIT_CODE_TEXT = re.compile(r"\d{10}_\d{2}v\d+")
 
 
 def _scope_lookup_key(value: Any) -> str:
@@ -1062,6 +1064,7 @@ def _public_course_scope_fit(scope_fit: Any) -> dict[str, Any]:
             if _clean(course_scope.get(key))
         },
         "direct_unit_codes": direct_unit_codes[:10],
+        **({"registered_unit_code": _clean(fit.get("registered_unit_code"))} if fit.get("registered_unit_code") else {}),
         "is_direct_or_near_scope": relation in COURSE_SCOPE_NEAR_RELATIONS,
         "requires_scope_review": alignment in {"adjacent", "distant", "unknown"},
     }
@@ -1089,12 +1092,15 @@ def _course_scope_fit(
     }
     direct_units = sorted(scope_unit_codes & linked_unit_codes)
     if direct_units:
+        # The code in the official course row, as opposed to a link this project derived.
+        registered = _clean(rowd.get("ncs_cl_cd"))
         return {
             "relation": "direct_scope_unit",
             "fields": ["unit_code"],
             "target_scope": target,
             "course_scope": course_scope,
             "direct_unit_codes": direct_units,
+            **({"registered_unit_code": registered} if registered in direct_units else {}),
         }
     for fields, relation in [
         (("major_code", "middle_code", "small_code", "sub_code"), "same_sub_classification"),
@@ -2325,8 +2331,11 @@ def resolve_ncs_query_scope(
         small_code = requested_filters["small_code"]
         sub_code = requested_filters["sub_code"]
     query_key = _scope_lookup_key(text)
+    # No NCS label contains a full unit code, so reading every name to compare it
+    # with one finds nothing. Callers that pass a code look it up by key instead.
+    scan_names = _NCS_UNIT_CODE_TEXT.fullmatch(text) is None
     candidates: list[dict[str, Any]] = []
-    class_rows = conn.execute(
+    class_rows = [] if not scan_names else conn.execute(
         """
         SELECT *
         FROM classifications
@@ -2363,7 +2372,7 @@ def resolve_ncs_query_scope(
                     **rowd,
                 }
             )
-    unit_scan_rows = conn.execute(
+    unit_scan_rows = [] if not scan_names and not alias_unit_code else conn.execute(
         """
         SELECT cu.unit_code, cu.unit_name_raw, c.major_code
         FROM competency_units cu
@@ -2459,7 +2468,7 @@ def resolve_ncs_query_scope(
                     **alias_row,
                 }
             )
-    element_scan_rows = conn.execute(
+    element_scan_rows = [] if not scan_names else conn.execute(
         """
         SELECT ce.element_id, ce.element_name_raw
         FROM competency_elements ce
@@ -2550,7 +2559,7 @@ def resolve_ncs_query_scope(
         LIMIT 2000
         """
         concept_params = (*[value for mask in concept_masks for value in (mask, mask)], *concept_patterns)
-    concept_rows = conn.execute(concept_sql, concept_params).fetchall()
+    concept_rows = [] if not scan_names else conn.execute(concept_sql, concept_params).fetchall()
     for row in concept_rows:
         rowd = dict(row)
         score = _candidate_score(rowd.get("concept_name") or "", text, query_key=query_key)
@@ -2717,12 +2726,16 @@ def _resolve_query_scope_units(
     ]
     matched_fields: tuple[str, ...] | None = None
     for candidate_level, name_field, code_fields in class_matches:
-        if text and _clean(source.get(name_field)) == text:
+        # 지게차 운전 is the classification 지게차운전, not just its first unit.
+        if text and _scope_lookup_key(source.get(name_field)) == _scope_lookup_key(text):
             match_level = candidate_level
             match_text = source.get(name_field)
             matched_fields = code_fields
             break
     if matched_fields:
+        # The source already satisfies every filter that was given, so its own codes keep them.
+        given = {"major_code": major_code, "middle_code": middle_code, "small_code": small_code, "sub_code": sub_code}
+        matched_fields += tuple(field for field, value in given.items() if value and field not in matched_fields)
         where = " AND ".join(f"c.{field} = ?" for field in matched_fields)
         rows = conn.execute(
             f"""
@@ -3260,7 +3273,8 @@ def _course_payloads_by_id(
             "concept_links": concept_links.get(cid, []),
             "element_links": element_links.get(cid, []),
             "goal_concept_links": goal_links.get(cid, []),
-            "delivery_relations": delivery.get(cid, []),
+            # The serving database has no derived rows; the course itself carries hours, level and methods.
+            "delivery_relations": delivery.get(cid) or _course_delivery_relations(course),
         }
     return payloads
 
@@ -3643,32 +3657,29 @@ def build_training_course_ontology_links(
     }
 
 
-def search_training_courses(
-    conn: sqlite3.Connection,
+def _training_course_filter(
     *,
-    query: str | None = None,
-    major_code: str | None = None,
-    unit_code: str | None = None,
-    concept_query: str | None = None,
-    limit: int = 20,
-    link_limit: int = DEFAULT_COURSE_LINK_LIMIT,
-    compact: bool = False,
-) -> list[dict[str, Any]]:
-    max_rows = clamp_limit(limit, default=20, maximum=100)
+    query: str | None,
+    major_code: str | None,
+    unit_code: str | None,
+    concept_query: str | None,
+    unit_codes: list[str] | None = None,
+) -> tuple[str, list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
     if query:
-        clauses.append(
-            "(tc.compe_unit_name LIKE ? ESCAPE '\\' OR tc.train_goal LIKE ? ESCAPE '\\')"
-        )
-        like = f"%{_escape_like(query)}%"
-        params.extend([like, like])
+        named = [_course_name_match(column, query) for column in _COURSE_NAME_COLUMNS]
+        clauses.append(f"({' OR '.join(clause for clause, _ in named)} OR tc.train_goal LIKE ? ESCAPE '\\')")
+        params.extend([*(pattern for _, pattern in named), f"%{_escape_like(query)}%"])
     if major_code:
         clauses.append("tc.ncs_lclas_cd = ?")
         params.append(major_code)
     if unit_code:
         clauses.append("tc.ncs_cl_cd = ?")
         params.append(unit_code)
+    if unit_codes:
+        clauses.append(f"tc.ncs_cl_cd IN ({', '.join('?' for _ in unit_codes)})")
+        params.extend(unit_codes)
     if concept_query:
         clauses.append(
             """
@@ -3682,7 +3693,63 @@ def search_training_courses(
             """
         )
         params.append(f"%{_escape_like(concept_query)}%")
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return (f"WHERE {' AND '.join(clauses)}" if clauses else ""), params
+
+
+# The course's own name, then the 세분류 it belongs to (노무 -> the 노무관리 courses).
+_COURSE_NAME_COLUMNS = ("tc.compe_unit_name", "tc.ncs_subd_cdnm")
+
+
+def _course_name_match(column: str, query: str) -> tuple[str, str]:
+    """Names are compared without spaces: 노무 관리 and 노무관리 are one name.
+
+    A short word is compared as written, or 인사 would match 디자인 사후관리.
+    """
+    joined = "".join(query.split())
+    compared = f"REPLACE({column}, ' ', '')" if len(joined) > 3 else column
+    return f"{compared} LIKE ? ESCAPE '\\'", f"%{_escape_like(joined if len(joined) > 3 else query.strip())}%"
+
+
+def count_training_courses(
+    conn: sqlite3.Connection,
+    *,
+    query: str | None = None,
+    major_code: str | None = None,
+    unit_code: str | None = None,
+    concept_query: str | None = None,
+    unit_codes: list[str] | None = None,
+) -> int:
+    where, params = _training_course_filter(
+        query=query, major_code=major_code, unit_code=unit_code, concept_query=concept_query, unit_codes=unit_codes
+    )
+    return int(conn.execute(f"SELECT COUNT(*) FROM ncs_training_courses tc {where}", params).fetchone()[0])
+
+
+def search_training_courses(
+    conn: sqlite3.Connection,
+    *,
+    query: str | None = None,
+    major_code: str | None = None,
+    unit_code: str | None = None,
+    concept_query: str | None = None,
+    limit: int = 20,
+    link_limit: int = DEFAULT_COURSE_LINK_LIMIT,
+    compact: bool = False,
+    unit_codes: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    max_rows = clamp_limit(limit, default=20, maximum=100)
+    where, params = _training_course_filter(
+        query=query, major_code=major_code, unit_code=unit_code, concept_query=concept_query, unit_codes=unit_codes
+    )
+    # A goal sentence often mentions another subject; courses named after the query come first.
+    order = ""
+    if query:
+        named = [_course_name_match(column, query) for column in _COURSE_NAME_COLUMNS]
+        order = "".join(f"{clause} DESC, " for clause, _ in named)
+        params = [*params, *(pattern for _, pattern in named)]
+    elif unit_codes:
+        order = f"CASE tc.ncs_cl_cd {' '.join(f'WHEN ? THEN {rank}' for rank in range(len(unit_codes)))} END, "
+        params = [*params, *unit_codes]
     if compact:
         course_columns = ", ".join(f"tc.{field}" for field in SUMMARY_TRAINING_COURSE_FIELDS)
         rows = conn.execute(
@@ -3700,7 +3767,7 @@ def search_training_courses(
                     WHERE l.training_course_id = tc.training_course_id) AS delivery_relation_count
             FROM ncs_training_courses tc
             {where}
-            ORDER BY tc.training_course_id
+            ORDER BY {order}tc.training_course_id
             LIMIT ?
             """,
             (*params, max_rows),
@@ -3713,7 +3780,7 @@ def search_training_courses(
         SELECT {course_columns}
         FROM ncs_training_courses tc
         {where}
-        ORDER BY tc.training_course_id
+        ORDER BY {order}tc.training_course_id
         LIMIT ?
         """,
         (*params, max_rows),
@@ -3950,6 +4017,7 @@ def _group_card(item: dict[str, Any]) -> dict[str, Any]:
         "rank": item.get("rank"),
         "course_name": course.get("compe_unit_name"),
         "training_course_id": course.get("training_course_id"),
+        "course_goal": _clean(course.get("train_goal")),
         "confidence_score": item.get("confidence_score"),
         "confidence_grade": item.get("confidence_grade"),
         "tier": tier.get("tier"),
@@ -4610,6 +4678,8 @@ def recommend_training_for_task(
         ranking_pool.sort(key=lambda item: (-float(item["score"]), _clean(item["row"]["compe_unit_name"])))
     selected = _diversify_top_k_candidates(ranking_pool, max_items=max_items)
     recommendations: list[dict[str, Any]] = []
+    # These belong to the asked scope, not to a course; reading them takes 30 ms.
+    scope_relations = _relation_rows(conn, source_concept_ids, limit=20) if selected else []
     for rank, candidate in enumerate(selected, start=1):
         row = candidate["row"]
         payload = candidate["payload"]
@@ -4678,7 +4748,7 @@ def recommend_training_for_task(
             "gap_ksa_concepts": gap_concepts,
             "matched_source_ksa_concepts": hit_source,
             "matched_gap_ksa_concepts": hit_gap,
-            "ontology_relations": _relation_rows(conn, source_concept_ids, limit=20),
+            "ontology_relations": [dict(relation) for relation in scope_relations],
             "delivery_evidence": delivery_evidence,
             "career_path_evidence": [
                 item
@@ -5669,6 +5739,7 @@ def _compact_course_card(
         course = {
             "training_course_id": item.get("training_course_id"),
             "compe_unit_name": item.get("course_name"),
+            "course_goal": item.get("course_goal"),
         }
     match = item.get("match") or {}
     tier = item.get("tier") or (item.get("recommendation_tier") or {}).get("tier") or item.get("display_tier")
