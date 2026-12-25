@@ -773,6 +773,20 @@ class _NcsUnitLexicon:
     def has_name(self, text: str) -> bool:
         return self._name_key(text) in self._names
 
+    def longest_names_in(self, sentence: str) -> set[str]:
+        """The longest official names of two words or more that a sentence has in full.
+
+        One-word names (자재관리, 상담) are ordinary words as well, so they do not count.
+        """
+        words = self._name_key(sentence).split()
+        for size in range(min(len(words), _NCS_SEARCH_LONGEST_NAME), 1, -1):
+            found = self._names.intersection(
+                " ".join(words[start:start + size]) for start in range(len(words) - size + 1)
+            )
+            if found:
+                return found
+        return set()
+
     def in_a_name(self, text: str) -> bool:
         key = self._name_key(text)
         return any(key in name for name in self._names)
@@ -894,6 +908,7 @@ class _NcsUnitLexicon:
 
 
 _NCS_SEARCH_LEXICON_WORD = re.compile(r"\w+").findall
+_NCS_SEARCH_LONGEST_NAME = 12  # words in the longest official unit name
 _NCS_UNIT_LEXICON_CACHE: dict[tuple[str, int, int, int], _NcsUnitLexicon] = {}
 _NCS_UNIT_LEXICON_LOCK = threading.Lock()
 
@@ -2714,20 +2729,6 @@ def _ncs_search_unit_request(conn: Any, phrase: str) -> str:
     return job
 
 
-def _units_named_first(conn: Any, sentence: str, order: list[str], rows: dict[str, Any], one_word: int) -> list[str]:
-    lexicon = _ncs_search_unit_lexicon(conn)
-    words = re.sub(r"[^0-9A-Za-z가-힣·()/&_-]+", " ", sentence).split()
-    shortest = 1 if one_word else 2
-    for size in range(min(len(words), 9), shortest - 1, -1):
-        named = [
-            code for start in range(len(words) - size + 1) if lexicon.has_name(" ".join(words[start:start + size]))
-            for code in order if lexicon._name_key(rows[code]["unit_name_raw"] if "unit_name_raw" in rows[code].keys() else rows[code]["unit_name"]) == lexicon._name_key(" ".join(words[start:start + size]))
-        ]
-        if named:
-            return list(dict.fromkeys([*named, *order]))
-    return order
-
-
 def _ncs_search_unframed_phrase(conn: Any, phrase: str) -> str:
     """The unit code or the job name a request asks for, without the words around it.
 
@@ -2735,15 +2736,16 @@ def _ncs_search_unframed_phrase(conn: Any, phrase: str) -> str:
     returned those for any job.
     """
     phrase = _NCS_SEARCH_SET_ASIDE.sub("", phrase)
-    codes = list(dict.fromkeys(found.group() for found in _NCS_SEARCH_UNIT_CODE.finditer(phrase)))
-    if len(codes) > 1:
+    # 0202020103, 0202020109 비교: every unit asked for. A phone number has ten digits too, so only known codes count.
+    written = dict.fromkeys(found.group() for found in _NCS_SEARCH_UNIT_CODE.finditer(phrase))
+    codes = [
+        code for code in list(written)[:2 * _NCS_SEARCH_FALLBACK_TOKEN_BOUND] if conn.execute(
+            "SELECT 1 FROM competency_units WHERE unit_code = :code OR SUBSTR(unit_code, 1, 10) = :code LIMIT 1",
+            {"code": code},
+        ).fetchone()
+    ]
+    if codes and codes != [phrase]:
         return " ".join(codes)
-    code = _NCS_SEARCH_UNIT_CODE.search(phrase)
-    if code and code.group() != phrase and conn.execute(
-        "SELECT 1 FROM competency_units WHERE unit_code = :code OR SUBSTR(unit_code, 1, 10) = :code LIMIT 1",
-        {"code": code.group()},
-    ).fetchone():
-        return code.group()
     phrase = without_requester(phrase)
     # 급여 담당자 교육 is a question for 급여 courses; 노사관계 교육훈련 without the person is a unit name.
     subject = requested_subject(conn, phrase, also=TRAINING_REQUEST_WORD_RE if _NCS_SEARCH_STAFF_TRAINING.search(phrase) else None)
@@ -4572,7 +4574,11 @@ def search_ncs(
                 rows = [by_code[code] for code in unit_sentence_order]
             elif is_sentence and piece_order:
                 selected_unit_tier = 3
-                piece_order = _units_named_first(conn, literal_phrase, piece_order, piece_rows, 0)
+                lexicon = _ncs_search_unit_lexicon(conn)
+                named = lexicon.longest_names_in(literal_phrase)
+                if named:
+                    # 영업계획 수립 담당자 직무기술서...: the unit named in full goes before those sharing its words.
+                    piece_order.sort(key=lambda code: lexicon._name_key(piece_rows[code]["unit_name_raw"]) not in named)
                 unit_sentence_order = piece_order
                 unit_piece_added = {code for code in missing if code in piece_rows}
                 # The sentence order leads; the lexical rows it does not hold keep their order behind it.

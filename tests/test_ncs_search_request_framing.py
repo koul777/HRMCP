@@ -299,9 +299,16 @@ class SearchRequestFramingTests(unittest.TestCase):
 
 class SeveralCodesTests(unittest.TestCase):
     def test_every_code_in_a_list_is_kept(self) -> None:
-        for text in ("0202020103, 0202020109", "0202020103 0202020109", "0202020103 0202020109 비교"):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.execute("CREATE TABLE competency_units (unit_code TEXT)")
+        conn.executemany("INSERT INTO competency_units VALUES (?)", [("0202020103_23v4",), ("0202020109_23v5",)])
+        for text in (
+            "0202020103, 0202020109", "0202020103 0202020109", "0202020103 0202020109 비교",
+            "0202020103 0202020109 문의 0212345678",
+        ):
             with self.subTest(text=text):
-                self.assertEqual(core._ncs_search_unframed_phrase(None, text), "0202020103 0202020109")
+                self.assertEqual(core._ncs_search_unframed_phrase(conn, text), "0202020103 0202020109")
 
 
 if __name__ == "__main__":
