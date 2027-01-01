@@ -152,9 +152,9 @@ open run_ncs_auto_update.command                           # 맥 화면의 터�
 `reports/accuracy/history.jsonl`에 쌓여 직전 값, 지금까지 최고값과 비교된다.
 
 - 검색: 능력단위명·코드 조회, 자연어 회귀셋(40), 개발셋(90), 긴 문장 질의(50)의 1위·3위 안 적중률과 MRR.
-- 추천: 교육체계 산출 계약 충족, 사람이 검토한 전환 시나리오의 기대 과정 재현율(표본 작음).
+- 추천: 교육체계 산출 계약 충족, 기대 과정과 검토 상태가 기록된 전환 표본의 상위 5개 과정 재현율(표본 작음).
 - 근거 데이터: 훈련과정 능력단위 연결률, 훈련목표 직접 근거 과정 비율, 자격 수집 커버리지, KSA 개념 실질 정의율,
-  전환 시나리오 사람 검토율.
+  전환 시나리오 검토 상태 기록률. 검토 상태의 승인 근거는 별도로 확인한다.
 - 숨겨 둔 검증셋(`ncs_search_eval_nl_holdout_v2.json`)은 읽지 않는다. 릴리스 판단 때만 따로 잰다.
   개발·회귀셋은 개선에 쓰는 셋이라 오른 수치가 일반화 성능을 뜻하지 않는다.
 - 측정 실패는 빌드를 실패시키지 않는다. 점수표는 사람 승인이나 릴리스 준비 완료 근거가 아니다.
@@ -162,6 +162,49 @@ open run_ncs_auto_update.command                           # 맥 화면의 터�
 ```bash
 .venv/bin/python scripts/ncs_accuracy_scorecard.py --db data/processed/ncs.db --label manual_YYYYMMDD
 ```
+
+### 맥에서 검색용 사본 준비하기
+
+완성된 Builder 버전을 기준으로 별도 검색 DB를 만들 수 있다. 아래 예시는 맥의 APFS와
+기존 로컬 실무 표현 파일을 사용한다. 자동 갱신과 서비스의 DB 경로는 그대로 유지된다.
+실무 표현은 기계 생성 검색 보조 자료이며 KSA 정의나 추천 근거로 쓰지 않는다.
+
+먼저 Builder의 쓰기가 끝난 버전을 고른다. 실행 중인 DB나 WAL에 미반영 변경이 있는 DB를
+파일 단위로 복사하면 안 된다. 예시의 기준 버전은 2027-01-01 측정에 사용한 버전이다.
+
+```bash
+set -eu
+export PYTHONPATH="$PWD/src"
+py=.venv/bin/python
+base=.state/ncs-data-builder/versions/20261224_203043_46aa4a60/ncs.db
+phrases=data/derived/unit_practitioner_phrases_qwen38_27b.jsonl
+test -s "$base" && test ! -s "$base-wal" && test ! -s "$base-journal" || exit 1
+mkdir -p data/derived
+work=$(mktemp -d "$PWD/data/derived/search.XXXXXXXX")
+db="$work/ncs.db"
+cp -c "$base" "$db"
+
+# 실무 표현 파일이 있으면 이 단계에서 함께 적재한다.
+if test -s "$phrases"; then
+  "$py" scripts/load_unit_search_phrases.py --db "$db" --phrases "$phrases"
+else
+  echo "실무 표현 없이 원천 검색 색인만 만듭니다."
+fi
+"$py" scripts/build_ncs_unit_search_index.py --db "$db" --with-task-evidence
+"$py" scripts/ncs_accuracy_scorecard.py --db "$db" --label search_copy \
+  --out-dir "$work/scorecard" --no-history
+"$py" scripts/audit_ncs_source_probes.py --db "$db" --out "$work/probes.json"
+printf '검증한 사본 %s\n' "$db"
+```
+
+- 실무 표현 파일과 DB는 저장소에 포함되지 않는다. 표현 파일이 없으면 원천 검색 색인의
+  비용과 결과만 비교한다. 경량 DB에는 별도 경량 원본의 새 사본을 사용하고 적재 명령에
+  `--compact`를 붙인다. 추천 테이블이 없는 사본은 전체 점수표를 생략하고 진단 명령에
+  `--only search`를 붙인다.
+- 실무 표현을 먼저 적재한 다음 능력단위와 과업·KSA 색인을 만든다. 분류나 근거가 바뀌면
+  기존 색인 사용이 중단될 수 있다. 새 버전으로 사본을 다시 만들고 같은 진단을 실행한다.
+- 해당 셸의 개별 검색 명령 앞에 `NCS_DB_PATH="$db" NCS_MCP_READ_ONLY=1`을 붙이면
+  이 사본을 사용한다. 환경 설정을 생략하면 기존 DB 선택 규칙이 적용된다.
 
 ## API 검토 범위
 
