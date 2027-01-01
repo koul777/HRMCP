@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
 import sys
 import unittest
@@ -15,7 +16,7 @@ for folder in (ROOT, ROOT / "src"):
         sys.path.insert(0, str(folder))
 
 from ncs_mcp import server  # noqa: E402
-from ncs_mcp.search import core  # noqa: E402
+from ncs_mcp.search import core, unit_evidence  # noqa: E402
 from ncs_mcp.search.prefix_index import UNIT_PREFIX_FTS, unit_prefix_state  # noqa: E402
 from scripts import build_ncs_unit_search_index as builder  # noqa: E402
 from tests import test_ncs_search_practitioner_phrases as fixtures  # noqa: E402
@@ -145,6 +146,113 @@ class UnitPrefixIndexTests(fixtures.PhraseFixture):
             conn.execute(f"DROP TABLE {UNIT_PREFIX_FTS}")
             self.assertEqual(unit_prefix_state(conn, False), (False, None))
         self.assertEqual(server.search_ncs("공고 심사", scope="unit"), before)
+
+    def _seed_evidence(self):
+        with self._open_db() as conn:
+            conn.execute("INSERT INTO competency_elements VALUES (100, '절차', ?)", (fixtures.TARGET,))
+            conn.execute(
+                "INSERT INTO performance_criteria VALUES (100, ?, ?, 100)",
+                ("ＡＬＰＨＡ Straße", "가나·다라 신호$배관"),
+            )
+            conn.execute(
+                "INSERT INTO ksa_items VALUES (100, 'knowledge', ?, ?, 100)",
+                ("고압기기 진단—교정", "카페 cafe\u0301 ABC_123"),
+            )
+
+    def test_task_and_ksa_index_preserves_boundary_scores_and_falls_back_for_phrases(self):
+        self._seed_evidence()
+        source = self.db
+        codes = [fixtures.TARGET, fixtures.POST]
+        queries = (
+            ["alpha", "strasse"], ["가나", "다라", "배관"], ["고압", "교정", "진단"],
+            ["카페", "café"], ["기기", "압기", "strasse"], ["alpha strasse", "교정"],
+            ["strasse 가나", "교정"], ["고압기기", "고압", "진단", "진단"],
+        )
+
+        def scores():
+            output = []
+            with self._open_db() as conn:
+                for terms in queries:
+                    joint, matches = {}, {}
+                    values = core._ncs_search_unit_task_ksa_scores(
+                        conn, codes, terms, joint_scores=joint, joint_matches=matches,
+                    )
+                    output.append((values, joint, matches))
+            return output
+
+        for mode in ("legacy", "v1", "v2"):
+            with self.subTest(mode=mode):
+                self.db = self.directory / f"word-index-{mode}.db"
+                shutil.copyfile(source, self.db)
+                with self._open_db() as conn:
+                    if mode == "v1":
+                        fixtures.recall.NcsSearchRecallTests()._add_normalized_columns(conn)
+                    elif mode == "v2":
+                        fixtures.recall.NcsSearchHybridRecallTests()._add_normalized_columns(conn)
+                before = scores()
+                self.assertEqual(before[4][0][fixtures.TARGET], 0)
+                self.assertEqual(before[6][0][fixtures.TARGET], 0)
+                self.assertGreater(before[5][0][fixtures.TARGET], 0)
+                summary = builder.build_index(self.db, with_task_evidence=True)
+                self.assertEqual(summary["task_evidence_documents"], 4)
+                with self._open_db() as conn:
+                    conn.execute("VACUUM")
+                    rows = unit_evidence.indexed_words(conn, codes, ["alpha"], mode)
+                    self.assertIn("strasse", rows[fixtures.TARGET][0])
+                    self.assertEqual(rows[fixtures.POST], [""])
+                    self.assertIsNone(unit_evidence.indexed_words(conn, codes, ["alpha strasse"], mode))
+                    self.assertIsNone(unit_evidence.indexed_words(conn, codes, ["alpha"], "other"))
+                    self.assertIsNone(unit_evidence.indexed_words(conn, [fixtures.INACTIVE], ["a"], mode))
+                self.assertEqual(scores(), before)
+
+    def test_stale_or_incomplete_unit_evidence_uses_source_and_rollback_restores_index(self):
+        self._seed_evidence()
+        builder.build_index(self.db, with_task_evidence=True)
+        with self._open_db() as conn:
+            def read():
+                return unit_evidence.indexed_words(conn, [fixtures.TARGET], ["alpha"], False)
+
+            before = read()
+            self.assertIsNotNone(before)
+            for sql in (
+                "INSERT INTO performance_criteria VALUES (101, '신규 절차', NULL, 100)",
+                "DELETE FROM competency_elements WHERE element_id = 100",
+                "INSERT INTO ksa_items VALUES (101, 'skill', '추가 실습', NULL, 100)",
+                "UPDATE classifications SET api_usg_yn = 'N' WHERE major_code = '02'",
+                f"DELETE FROM {unit_evidence.EVIDENCE_WORDS}",
+            ):
+                conn.execute("SAVEPOINT edit")
+                conn.execute(sql)
+                self.assertIsNone(read())
+                conn.execute("ROLLBACK TO edit")
+                conn.execute("RELEASE edit")
+                self.assertEqual(read(), before)
+            conn.execute("INSERT INTO performance_criteria VALUES (102, '신규 실습', NULL, 100)")
+            score = core._ncs_search_unit_task_ksa_scores(conn, [fixtures.TARGET], ["신규", "실습"])
+            self.assertGreater(score[fixtures.TARGET], 0)
+        builder.build_index(self.db, with_task_evidence=True)
+        with self._open_db() as conn:
+            self.assertIn("신규", unit_evidence.indexed_words(
+                conn, [fixtures.TARGET], ["신규"], False,
+            )[fixtures.TARGET][0])
+        builder.build_index(self.db)
+        with self._open_db() as conn:
+            self.assertIsNone(unit_evidence.indexed_words(conn, [fixtures.TARGET], ["alpha"], False))
+
+    def test_evidence_index_rollback_and_unreadable_data_keep_the_base_query_available(self):
+        self._seed_evidence()
+        builder.build_index(self.db, with_task_evidence=True)
+        with patch.object(builder, "_unit_evidence_documents", side_effect=ValueError("interrupted")):
+            with self.assertRaisesRegex(ValueError, "interrupted"):
+                builder.build_index(self.db, with_task_evidence=True)
+        with self._open_db() as conn:
+            self.assertIsNotNone(unit_evidence.indexed_words(conn, [fixtures.TARGET], ["alpha"], False))
+            conn.execute(f"UPDATE {unit_evidence.EVIDENCE_STATE} SET dictionary = X'0102'")
+            self.assertIsNone(unit_evidence.indexed_words(conn, [fixtures.TARGET], ["alpha"], False))
+            score = core._ncs_search_unit_task_ksa_scores(conn, [fixtures.TARGET], ["alpha", "strasse"])
+            self.assertGreater(score[fixtures.TARGET], 0)
+            conn.execute(f"DROP TABLE {unit_evidence.EVIDENCE_WORDS}")
+            self.assertIsNone(unit_evidence.indexed_words(conn, [fixtures.TARGET], ["alpha"], False))
 
     def test_index_refuses_canonical_copy_and_hardlinks(self):
         link = self.db.with_name("link.db")

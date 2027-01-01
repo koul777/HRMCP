@@ -20,7 +20,7 @@ from ncs_mcp.query_router import (
 )
 from ncs_mcp.classification_identity import unit_classification_join
 
-from . import practitioner_phrases
+from . import practitioner_phrases, unit_evidence
 from .prefix_index import (
     PREFIX_FTS_REQUIRED_MANIFEST,
     PREFIX_FTS_TABLES,
@@ -2545,31 +2545,16 @@ def _ncs_search_fallback_ranking(
     return score_clause, meaningful_clause, rank_params
 
 
-def _ncs_search_unit_task_ksa_scores(
+def _read_ncs_unit_evidence(
     conn: Any,
-    unit_codes: list[str],
-    fallback_tokens: list[str],
-    token_weights: dict[str, float] | None = None,
-    *,
-    normalized: bool | str | None = None,
-    joint_tokens: list[str] | None = None,
-    joint_scores: dict[str, float] | None = None,
-    joint_matches: dict[str, set[str]] | None = None,
-) -> dict[str, float]:
-    """Score task/KSA evidence for an already retrieved unit candidate set.
-
-    This is intentionally a second-stage lookup.  It never scans the full
-    criteria/KSA corpus for every query: only unit codes already returned by
-    the lexical fallback are fetched through the element indexes.  Evidence
-    contributes once per matched query token, avoiding a verbosity bias toward
-    units with more criteria rows.
-    """
-    candidates = list(dict.fromkeys(str(code) for code in unit_codes if code))
-    tokens = list(dict.fromkeys(token for token in fallback_tokens if token))
-    if not candidates or not tokens:
-        return {}
-    if normalized is None:
-        normalized = _normalized_search_storage(conn)
+    candidates: list[str],
+    needles: dict[str, str],
+    normalized: bool | str,
+) -> dict[str, list[str]]:
+    cached = unit_evidence.indexed_words(conn, candidates, needles.values(), normalized)
+    if cached is not None:
+        return cached
+    tokens = list(needles)
     parameters = {
         f"task_ksa_unit_{index}": code
         for index, code in enumerate(candidates)
@@ -2578,10 +2563,6 @@ def _ncs_search_unit_task_ksa_scores(
     # boundary check. Legacy raw LIKE would discard fullwidth/decomposed/casefold
     # matches before Python sees them, so legacy snapshots fetch the candidate
     # units' evidence without this additional text prefilter.
-    normalized_terms = {token: normalize_search_text(token) for token in tokens}
-    needles = normalized_terms if normalized else {
-        token: _fold_legacy_search_text(token) for token in tokens
-    }
     if normalized:
         for index, token in enumerate(tokens):
             parameters[f"task_ksa_like_{index}"] = (
@@ -2651,6 +2632,39 @@ def _ncs_search_unit_task_ksa_scores(
             else _fold_legacy_search_text(row["evidence_text"])
         )
         evidence_by_unit[str(row["unit_code"])].append(value)
+    return evidence_by_unit
+
+
+def _ncs_search_unit_task_ksa_scores(
+    conn: Any,
+    unit_codes: list[str],
+    fallback_tokens: list[str],
+    token_weights: dict[str, float] | None = None,
+    *,
+    normalized: bool | str | None = None,
+    joint_tokens: list[str] | None = None,
+    joint_scores: dict[str, float] | None = None,
+    joint_matches: dict[str, set[str]] | None = None,
+) -> dict[str, float]:
+    """Score task/KSA evidence for an already retrieved unit candidate set.
+
+    This is intentionally a second-stage lookup.  It never scans the full
+    criteria/KSA corpus for every query: only unit codes already returned by
+    the lexical fallback are fetched through the element indexes.  Evidence
+    contributes once per matched query token, avoiding a verbosity bias toward
+    units with more criteria rows.
+    """
+    candidates = list(dict.fromkeys(str(code) for code in unit_codes if code))
+    tokens = list(dict.fromkeys(token for token in fallback_tokens if token))
+    if not candidates or not tokens:
+        return {}
+    if normalized is None:
+        normalized = _normalized_search_storage(conn)
+    normalized_terms = {token: normalize_search_text(token) for token in tokens}
+    needles = normalized_terms if normalized else {
+        token: _fold_legacy_search_text(token) for token in tokens
+    }
+    evidence_by_unit = _read_ncs_unit_evidence(conn, candidates, needles, normalized)
     weights = token_weights or {}
     joint_terms = {
         normalize_search_text(token)
