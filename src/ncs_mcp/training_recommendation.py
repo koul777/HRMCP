@@ -1154,14 +1154,23 @@ def _preferred_course_candidates_for_top_k(candidates: list[dict[str, Any]]) -> 
     return preferred or list(candidates)
 
 
-def _course_candidate_sort_key(item: dict[str, Any]) -> tuple[int, int, float, str]:
+def _course_candidate_sort_key(item: dict[str, Any]) -> tuple[int, int, float, int, int, str]:
     match = item.get("match") or {}
     relation = _clean((match.get("course_scope_fit") or {}).get("relation"))
     row = _row_dict(item.get("row"))
+    # Several courses can reach the same score cap. Within an exact tie on a
+    # directly linked target unit, prefer literal goal evidence, then the
+    # distinct KSA covered in each role. Raw link multiplicity has no effect.
+    direct_goal = coverage = 0
+    if relation == "direct_scope_unit" and match.get("direct_unit_evidence"):
+        direct_goal = 1 if int(match.get("goal_direct_concept_hits") or 0) > 0 else 0
+        coverage = len(set(match.get("gap_hit_ids") or [])) + len(set(match.get("goal_hit_ids") or []))
     return (
         1 if _is_distant_scope_concept_only_candidate(match) else 0,
         COURSE_SCOPE_RELATION_RANK.get(relation, 9),
         -float(item["score"]),
+        -direct_goal,
+        -coverage,
         _clean(row.get("compe_unit_name")),
     )
 

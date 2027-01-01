@@ -2906,6 +2906,41 @@ class TrainingRecommendationTests(unittest.TestCase):
             ["direct unit", "same HR support", "adjacent labor", "generic adjacent"],
         )
 
+    def test_exact_course_ties_use_goal_text_then_distinct_coverage_before_name(self) -> None:
+        def candidate(name, *, score=0.6, relation="direct_scope_unit", direct=True,
+                      literal=0, gaps=(), goals=(), tokens=0):
+            return {
+                "row": {"compe_unit_name": name},
+                "score": score,
+                "match": {
+                    "course_scope_fit": {"relation": relation},
+                    "direct_unit_evidence": direct,
+                    "goal_direct_concept_hits": literal,
+                    "goal_token_concept_hits": tokens,
+                    "gap_hit_ids": list(gaps),
+                    "goal_hit_ids": list(goals),
+                },
+            }
+
+        courses = [
+            candidate("a tokens", tokens=99, gaps=[1, 1, 1, 1], goals=[1, 1, 1]),
+            candidate("b broader", gaps=[3, 4], goals=[3]),
+            candidate("c direct", literal=1, gaps=[4], goals=[4]),
+            candidate("d repeated", literal=4, gaps=[4, 4], goals=[4]),
+            candidate("e higher score", score=0.600001),
+            candidate("f lower score", score=0.599999, literal=10),
+            candidate("g near", score=1.0, relation="same_small_classification", direct=False),
+            candidate("h near with goal", score=1.0, relation="same_small_classification",
+                      direct=False, literal=1, gaps=[2, 3, 4], goals=[4]),
+        ]
+        saved = deepcopy(courses)
+        names = [item["row"]["compe_unit_name"] for item in sorted(courses, key=_course_candidate_sort_key)]
+        self.assertEqual(names, [
+            "e higher score", "c direct", "d repeated", "b broader", "a tokens",
+            "f lower score", "g near", "h near with goal",
+        ])
+        self.assertEqual(courses, saved)
+
     def test_recommendation_tier_keeps_weak_direct_matches_supplemental(self) -> None:
         weak_direct = _recommendation_tier(
             0.46,
