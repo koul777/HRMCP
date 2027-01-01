@@ -166,6 +166,25 @@ class PractitionerPhraseSearchTests(PhraseFixture):
         self.assertNotIn(TARGET, [item["id"] for item in result["results"]])
         self.assertEqual(result["practitioner_phrases"]["added_candidates"], 0)
 
+    def test_additional_hint_terms_are_bounded_and_leave_source_evidence_intact(self) -> None:
+        selected = ["용접", "설비"]
+        trace = {"용접이음부": "용접", "설비": "설비"}
+        unresolved = ["교정기"]
+        terms = core._practitioner_query_terms(
+            "우리 회사에서 용접이음부 설비 교정기 가공물을 가공물 관리 업무를 합니다",
+            selected, trace, unresolved,
+        )
+        self.assertEqual(terms, ["용접", "설비", "교정기", "가공물"])
+        self.assertEqual(selected, ["용접", "설비"])
+        self.assertEqual(unresolved, ["교정기"])
+        words = [f"part{i}" for i in range(50)]
+        limit = 2 * core._NCS_SEARCH_UNIT_TERM_LIMIT
+        for phrase, evidence in ((" ".join(words), []), ("후속장비", words)):
+            self.assertEqual(
+                core._practitioner_query_terms(phrase, selected, trace, evidence),
+                selected + words[:limit],
+            )
+
     def test_phrase_agreement_requires_independent_source_terms_and_keeps_discount(self) -> None:
         match = practitioner_phrases.PhraseMatch(1.25, ["ＡＢＣ", "abc", "용접", "가공"])
         joint = {"abc", "용접"}

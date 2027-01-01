@@ -2677,6 +2677,34 @@ def _ncs_search_unit_task_ksa_scores(
     return scores
 
 
+def _practitioner_query_terms(
+    phrase: str,
+    unit_terms: list[str],
+    term_trace: dict[str, str],
+    evidence_words: list[str],
+) -> list[str]:
+    """Recover subjects omitted by the lexical window for hint lookup only."""
+    # Preserve the lexical and unresolved terms first. Never expand the task
+    # or KSA evidence list with words added solely for machine-generated hints.
+    terms = dict.fromkeys(unit_terms)
+    limit = len(terms) + 2 * _NCS_SEARCH_UNIT_TERM_LIMIT
+    for term in evidence_words:
+        if len(terms) >= limit:
+            return list(terms)
+        terms[term] = None
+    for word in phrase.split():
+        if len(terms) >= limit:
+            break
+        if len(word) < 2 or word in term_trace or word.casefold() in _NCS_SEARCH_LONG_QUERY_STOPWORDS:
+            continue
+        stems = _ncs_search_term_stems(word)
+        stem = stems[0] if stems else word
+        if stem.casefold() in _NCS_SEARCH_LONG_QUERY_STOPWORDS or stem.casefold() in _NCS_SEARCH_GENERIC_TOKENS:
+            continue
+        terms[stem] = None
+    return list(terms)
+
+
 def _corroborated_phrase_score(
     match: practitioner_phrases.PhraseMatch, joint_terms: set[str],
 ) -> float:
@@ -3947,7 +3975,9 @@ def search_ncs(
                         _NCS_SEARCH_GENERIC_TOKEN_FACTOR
                         if term.casefold() in _NCS_SEARCH_GENERIC_TOKENS else 1.0,
                     )
-                    for term in (*unit_terms, *unit_evidence_words)
+                    for term in _practitioner_query_terms(
+                        phrase, unit_terms, unit_term_trace, unit_evidence_words,
+                    )
                 }
                 phrase_matches = practitioner_phrases.score_phrases(
                     conn,
