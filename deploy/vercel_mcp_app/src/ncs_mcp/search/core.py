@@ -1152,6 +1152,11 @@ def _select_ncs_search_unit_terms(
     return terms, trace, evidence_words
 
 
+def _fold_legacy_search_text(value: Any) -> str:
+    """Preserve the legacy unit-code exception when folding raw evidence."""
+    return _normalize_ncs_search_text(value).casefold()
+
+
 def _ncs_search_boundary_match(value: Any, needle: Any) -> int:
     """Return 1 when ``needle`` starts at a lexical boundary in ``value``.
 
@@ -1163,8 +1168,8 @@ def _ncs_search_boundary_match(value: Any, needle: Any) -> int:
     The helper is deliberately small and deterministic so it can be registered
     as a SQLite UDF for every search connection and reused by Python metadata.
     """
-    normalized_value = _normalize_ncs_search_text(value).casefold()
-    normalized_needle = _normalize_ncs_search_text(needle).casefold()
+    normalized_value = _fold_legacy_search_text(value)
+    normalized_needle = _fold_legacy_search_text(needle)
     return _ncs_search_boundary_match_normalized(normalized_value, normalized_needle)
 
 
@@ -2533,10 +2538,15 @@ def _ncs_search_unit_task_ksa_scores(
     # boundary check. Legacy raw LIKE would discard fullwidth/decomposed/casefold
     # matches before Python sees them, so legacy snapshots fetch the candidate
     # units' evidence without this additional text prefilter.
-    for index, token in enumerate(tokens):
-        parameters[f"task_ksa_like_{index}"] = (
-            f"%{_escape_ncs_search_like(normalize_search_text(token) if normalized else token)}%"
-        )
+    normalized_terms = {token: normalize_search_text(token) for token in tokens}
+    needles = normalized_terms if normalized else {
+        token: _fold_legacy_search_text(token) for token in tokens
+    }
+    if normalized:
+        for index, token in enumerate(tokens):
+            parameters[f"task_ksa_like_{index}"] = (
+                f"%{_escape_ncs_search_like(needles[token])}%"
+            )
     unit_placeholders = ", ".join(
         f":task_ksa_unit_{index}" for index in range(len(candidates))
     )
@@ -2591,12 +2601,16 @@ def _ncs_search_unit_task_ksa_scores(
           AND {evidence_filter('ki.ksa_text_refined')}
         """,
         parameters,
-    ).fetchall()
+    )
+    # A raw evidence row used to be folded once per query token. Fold it
+    # once while streaming, then use the same boundary check as the Builder.
     evidence_by_unit: dict[str, list[str]] = {code: [] for code in candidates}
     for row in rows:
-        evidence_by_unit.setdefault(str(row["unit_code"]), []).append(
-            str(row["evidence_match_text" if normalized else "evidence_text"] or "")
+        value = (
+            str(row["evidence_match_text"] or "") if normalized
+            else _fold_legacy_search_text(row["evidence_text"])
         )
+        evidence_by_unit[str(row["unit_code"])].append(value)
     weights = token_weights or {}
     joint_terms = {
         normalize_search_text(token)
@@ -2616,16 +2630,13 @@ def _ncs_search_unit_task_ksa_scores(
         matched_token_count = 0
         joint_matched: set[str] = set()
         for token in tokens:
+            needle = needles[token]
             if any(
-                (
-                    _ncs_search_boundary_match_normalized(
-                        evidence, normalize_search_text(token)
-                    ) if normalized else _ncs_search_boundary_match(evidence, token)
-                ) == 1
+                _ncs_search_boundary_match_normalized(evidence, needle)
                 for evidence in evidence_rows
             ):
                 matched_token_count += 1
-                joint_token = normalize_search_text(token)
+                joint_token = normalized_terms[token]
                 if joint_token in joint_terms:
                     joint_matched.add(joint_token)
                 token_factor = weights.get(

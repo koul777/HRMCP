@@ -359,6 +359,29 @@ class NcsSearchRecallTests(unittest.TestCase):
                             conn.execute("ROLLBACK TO unicode_case")
                             conn.execute("RELEASE unicode_case")
 
+    def test_task_evidence_is_folded_once_per_row_and_keeps_legacy_codes(self) -> None:
+        raw_text = "Ｒｅｐｏｒｔ—Straße 대체자료"
+        with self._open_db() as conn:
+            conn.executemany(
+                "INSERT INTO performance_criteria (element_id, criteria_text_raw) VALUES (5, ?)",
+                [(raw_text,), ("ABC_123",)],
+            )
+            joint, matches = {}, {}
+            with patch.object(
+                search_core, "_normalize_ncs_search_text",
+                wraps=search_core._normalize_ncs_search_text,
+            ) as fold:
+                scores = search_core._ncs_search_unit_task_ksa_scores(
+                    conn, ["U_TASK_SIGNAL", "U_NAME_ONLY"],
+                    ["report", "strasse", "자료", "abc_123", "report", "123"],
+                    joint_scores=joint, joint_matches=matches,
+                )
+            self.assertEqual(sum(call.args == (raw_text,) for call in fold.call_args_list), 1)
+            self.assertEqual(scores["U_TASK_SIGNAL"], 3 * search_core._NCS_SEARCH_TASK_KSA_WEIGHT)
+            self.assertEqual(scores["U_NAME_ONLY"], 0)
+            self.assertEqual(matches["U_TASK_SIGNAL"], {"report", "strasse", "abc 123"})
+            self.assertEqual(joint["U_TASK_SIGNAL"], 2 * search_core._NCS_SEARCH_TASK_KSA_JOINT_WEIGHT)
+
     def test_normalized_alias_and_classification_fields_keep_raw_metadata(self) -> None:
         with self._open_db() as conn:
             conn.execute("INSERT INTO ncs_query_aliases VALUES ('U_EXACT', ?, '')", ("ＡＬＩＡＳ Straße",))
