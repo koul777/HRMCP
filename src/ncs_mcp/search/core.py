@@ -2677,6 +2677,17 @@ def _ncs_search_unit_task_ksa_scores(
     return scores
 
 
+def _corroborated_phrase_score(
+    match: practitioner_phrases.PhraseMatch, joint_terms: set[str],
+) -> float:
+    """Reward agreement only for distinct terms already found in task/KSA text."""
+    # Joint terms already exclude generic words and overlapping prefixes.
+    # Preserve the rarity discount even when a hint occurs in every unit.
+    shared = joint_terms.intersection(normalize_search_text(term) for term in match.terms)
+    bonus = _NCS_SEARCH_TASK_KSA_WEIGHT * max(0, len(shared) - 1)
+    return match.score + min(bonus, match.score)
+
+
 def _ncs_search_unit_fallback_score(
     item: dict[str, Any],
     fallback_tokens: list[str],
@@ -4020,7 +4031,9 @@ def search_ncs(
                 # Generated hints contribute only to the additive score. Joint
                 # task evidence and public source match fields remain unchanged.
                 for code in unit_task_ksa_scores.keys() & phrase_matches.keys():
-                    unit_task_ksa_scores[code] += phrase_matches[code].score
+                    unit_task_ksa_scores[code] += _corroborated_phrase_score(
+                        phrase_matches[code], unit_task_ksa_joint_matches.get(code, set()),
+                    )
 
         if "element" in requested_types:
             columns = ("ce.element_name_raw",)

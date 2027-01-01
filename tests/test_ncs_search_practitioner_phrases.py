@@ -166,6 +166,20 @@ class PractitionerPhraseSearchTests(PhraseFixture):
         self.assertNotIn(TARGET, [item["id"] for item in result["results"]])
         self.assertEqual(result["practitioner_phrases"]["added_candidates"], 0)
 
+    def test_phrase_agreement_requires_independent_source_terms_and_keeps_discount(self) -> None:
+        match = practitioner_phrases.PhraseMatch(1.25, ["ＡＢＣ", "abc", "용접", "가공"])
+        joint = {"abc", "용접"}
+        self.assertEqual(core._corroborated_phrase_score(match, set()), 1.25)
+        self.assertEqual(core._corroborated_phrase_score(match, {"abc", "설비"}), 1.25)
+        self.assertEqual(
+            core._corroborated_phrase_score(match, joint),
+            1.25 + core._NCS_SEARCH_TASK_KSA_WEIGHT,
+        )
+        self.assertEqual(joint, {"abc", "용접"})
+        for score in (0.0, 0.08):
+            weak = match._replace(score=score)
+            self.assertAlmostEqual(core._corroborated_phrase_score(weak, joint), 2 * score)
+
     def test_existing_candidate_receives_boost_without_duplicate_or_repeated_score(self) -> None:
         self.assertEqual(server.search_ncs(QUERY, scope="unit")["results"][0]["id"], POST)
         self._load({EXAM: ["면접 서류", "면접 일정", "면접 후속"]})
