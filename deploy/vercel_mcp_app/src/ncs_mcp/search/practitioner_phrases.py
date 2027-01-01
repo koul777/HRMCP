@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from typing import NamedTuple
 
@@ -10,9 +12,10 @@ from .normalization import normalize_search_text
 
 
 TABLE = "ncs_unit_search_phrases"
-# Untuned starting value for the first recall evaluation.
 PHRASE_WEIGHT = 1.0
 MAX_ADDED_CANDIDATES = 20
+# Discount only terms shared by more than this many distinct visible units.
+FULL_WEIGHT_UNITS = 20
 
 
 class PhraseMatch(NamedTuple):
@@ -75,10 +78,32 @@ def score_phrases(
             if boundary_match(text, normalized):
                 hits.setdefault(code, set()).add(term)
 
+    # Repetition within a unit never increases document frequency. Count
+    # only units eligible for this search, including the hard scope filter.
+    frequency = Counter(term for matched in hits.values() for term in matched)
+    common = {term: n for term, n in frequency.items() if n > FULL_WEIGHT_UNITS}
+    weights = {term: PHRASE_WEIGHT * term_weights[term] for term in frequency}
+    if common:
+        total = conn.execute(
+            f"""
+            SELECT COUNT(*) FROM competency_units cu
+            {classification_join}
+            WHERE ({scope_clause or '1 = 1'})
+              AND EXISTS (SELECT 1 FROM main.{TABLE} p WHERE p.unit_code = cu.unit_code)
+            """,
+            scope_params,
+        ).fetchone()[0]
+        # At the threshold the multiplier is one. At corpus saturation a
+        # term carries no information, but it remains in the matched terms.
+        if total > FULL_WEIGHT_UNITS:
+            denominator = math.log(total / FULL_WEIGHT_UNITS)
+            for term, count in common.items():
+                weights[term] *= math.log(total / min(count, total)) / denominator
+
     matches = {}
     for code, matched in hits.items():
         ordered = [term for term in terms.values() if term in matched]
-        score = sum(PHRASE_WEIGHT * term_weights[term] for term in ordered)
+        score = sum(weights[term] for term in ordered)
         matches[code] = PhraseMatch(score, ordered)
     return matches
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import sqlite3
 import sys
 import tempfile
@@ -219,6 +220,35 @@ class PractitionerPhraseSearchTests(PhraseFixture):
         self.assertIn(TARGET, [row["id"] for row in first["results"]])
         self.assertEqual(full["returned"], 63)
         self.assertEqual(first["next_offset"], 3)
+
+    def test_frequency_is_per_visible_unit_and_respects_hard_scope(self) -> None:
+        codes = [f"EXTRA_{i:02}" for i in range(24)]
+        with self._open_db() as conn:
+            conn.executemany(
+                "INSERT INTO competency_units VALUES (?, '추가 단위', '', '4', 1)",
+                [(code,) for code in codes],
+            )
+        self._load({
+            **{code: ["검사 기록", "검사 일정"] for code in codes[:21]},
+            **{code: ["문서 작성"] for code in codes[21:]},
+            TARGET: ["검사 준비", "납품 검수"],
+            INACTIVE: ["검사 결과"], OTHER: ["검사 서류"],
+        })
+        with self._open_db() as conn:
+            matches = practitioner_phrases.score_phrases(
+                conn, {"검사": 0.5, "납품": 1.0},
+                classification_join=core.unit_classification_join(conn),
+                scope_clause="c.major_code = :major", scope_params={"major": "02"},
+                escape_like=core._escape_ncs_search_like,
+                boundary_match=core._ncs_search_boundary_match_normalized,
+            )
+        self.assertEqual(len(matches), 22)
+        self.assertEqual(matches[TARGET].terms, ["검사", "납품"])
+        expected = 0.5 * math.log(25 / 22) / math.log(25 / 20)
+        self.assertAlmostEqual(matches[TARGET].score, 1.0 + expected)
+        self.assertAlmostEqual(matches[codes[0]].score, expected)
+        self.assertNotIn(INACTIVE, matches)
+        self.assertNotIn(OTHER, matches)
 
     def test_only_best_twenty_new_units_are_admitted(self) -> None:
         codes = [f"ADDED_{i:02}" for i in range(21)]
