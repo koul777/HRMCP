@@ -49,17 +49,17 @@ class Metric(NamedTuple):
 METRICS = [
     Metric("search_exact_name_hit1", "능력단위명 그대로 검색 1위 적중률", "검색",
            "능력단위 이름을 그대로 넣었을 때 그 능력단위가 1위로 나오는 비율(대분류마다 10개)"),
-    Metric("search_exact_code_hit1", "능력단위 코드 검색 1위 적중률", "검색", "능력단위 코드로 찾을 때 1위 적중"),
+    Metric("search_exact_code_hit1", "능력단위 코드 검색 1위 적중률", "검색", "원천 코드 표본의 1위 적중률. 비활성 분류도 분모에 포함"),
     Metric("search_regression_hit3", "자연어 회귀셋 3위 안 적중률", "검색",
            "HR 질의 40개. 개선 중 떨어지면 안 되는 기준"),
-    Metric("search_dev_hit1", "자연어 개발셋 1위 적중률", "검색", "HR 질의 90개(개선에 쓰는 셋)"),
-    Metric("search_dev_hit3", "자연어 개발셋 3위 안 적중률", "검색", "HR 질의 90개"),
+    Metric("search_dev_hit1", "자연어 개발셋 1위 적중률", "검색", "인사·노무·교육·총무·회계 45개와 비HR 45개(개발용)"),
+    Metric("search_dev_hit3", "자연어 개발셋 3위 안 적중률", "검색", "인사·노무·교육·총무·회계 45개와 비HR 45개"),
     Metric("search_long_hit1", "긴 문장 질의 1위 적중률", "검색", "업무 상황을 문장으로 쓴 질의 50개"),
     Metric("search_long_hit3", "긴 문장 질의 3위 안 적중률", "검색", "업무 상황을 문장으로 쓴 질의 50개"),
     Metric("search_long_mrr", "긴 문장 질의 MRR", "검색", "정답 순위의 역수 평균", unit="score"),
     Metric("plan_contract_ok", "교육체계 산출 계약 충족", "추천", "교육경로 계획 응답에 필수 필드가 모두 있으면 1"),
     Metric("transition_expected_recall", "검토된 전환 시나리오 기대과정 재현율", "추천",
-           "사람이 검토한 전환 시나리오에서 기대 과정이 상위 5개 안에 나온 비율(표본 작음)"),
+           "검토 상태가 있는 표본에서 기대 과정이 상위 5개 안에 나온 비율. 승인 근거는 별도로 확인"),
     Metric("course_unit_link_rate", "훈련과정 능력단위 연결률", "근거 데이터", "능력단위에 연결된 훈련과정 비율"),
     Metric("course_goal_direct_rate", "훈련목표 직접 근거 과정 비율", "근거 데이터",
            "훈련목표 문장이 KSA 개념을 직접 언급하는 과정 비율(가장 강한 추천 근거)"),
@@ -67,7 +67,7 @@ METRICS = [
     Metric("qualification_coverage", "자격 API 수집 커버리지", "근거 데이터", "수집 완료 또는 빈 응답이 확인된 능력단위 비율"),
     Metric("concept_defined_rate", "KSA 개념 실질 정의율", "근거 데이터",
            "사람이 확인한 정의가 있는 개념 비율(현재 대부분 고정 문장 후보)"),
-    Metric("transition_reviewed_rate", "전환 시나리오 사람 검토율", "근거 데이터", "검토 완료 시나리오 비율"),
+    Metric("transition_reviewed_rate", "전환 시나리오 검토 상태 기록률", "근거 데이터", "DB에 기록된 검토 상태의 비율. 승인 근거는 별도로 확인"),
 ]
 
 
