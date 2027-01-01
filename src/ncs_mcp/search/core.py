@@ -3692,6 +3692,7 @@ def search_ncs(
     unit_task_ksa_joint_matches: dict[str, set[str]] = {}
     phrase_matches: dict[str, practitioner_phrases.PhraseMatch] = {}
     phrase_added_candidates = 0
+    unit_lexical_fetched = 0
     unit_rerank_limit = _NCS_SEARCH_UNIT_RERANK_WINDOW
     search_context: dict[str, Any]
     with _required_runtime_helper("open_db", _OPEN_DB_FACTORY)() as conn:
@@ -3917,6 +3918,7 @@ def search_ncs(
                     "rerank_candidate_limit": unit_candidate_limit,
                 },
             )
+            unit_lexical_fetched = len(rows)
             selected_unit_tier = min((int(row["match_tier"]) for row in rows), default=None)
             if (
                 selected_unit_tier == 3
@@ -3946,8 +3948,14 @@ def search_ncs(
                     boundary_match=_ncs_search_boundary_match_normalized,
                     visible_hint_count=hint_count,
                 )
+                # Compare against the fixed rerank window, never the variable
+                # fetch limit. A lexical hit at position 75 must compete the
+                # same way on page one and on a 100-row request.
+                window = [
+                    row for row in rows[:unit_rerank_limit] if int(row["match_tier"]) == 3
+                ]
                 extra_codes = practitioner_phrases.additional_unit_codes(
-                    phrase_matches, (row["unit_code"] for row in rows),
+                    phrase_matches, (row["unit_code"] for row in window),
                 )
                 if extra_codes:
                     bindings = {f"extra_unit_{i}": code for i, code in enumerate(extra_codes)}
@@ -3960,11 +3968,15 @@ def search_ncs(
                     )
                     by_code = {row["unit_code"]: row for row in extra_rows}
                     additions = [by_code[code] for code in extra_codes if code in by_code]
-                    # Keep the entire lexical rerank window, then score every
-                    # admission alongside it, ahead of the unscored page tail.
-                    rows[unit_rerank_limit:unit_rerank_limit] = additions
+                    # A promoted row may already be present in the unscored
+                    # tail or morphology fill. Move it rather than returning
+                    # it a second time as the client pages further down.
+                    tail = [
+                        row for row in rows[len(window):] if row["unit_code"] not in by_code
+                    ]
+                    rows = window + additions + tail
                     phrase_added_candidates = len(additions)
-                    unit_rerank_limit += phrase_added_candidates
+                    unit_rerank_limit = len(window) + phrase_added_candidates
             for row in rows:
                 raw_candidates["unit"].append(
                     {
@@ -4306,9 +4318,9 @@ def search_ncs(
         selected_candidates = candidates_by_type[item_type]
         fetched = raw_candidates[item_type]
         selected_tier = selected_tier_by_type[item_type]
-        # Phrase admissions are appended after the lexical fetch; the sentinel
-        # compares only what the lexical query returned against its limit.
-        lexical_fetched = len(fetched) - (phrase_added_candidates if item_type == "unit" else 0)
+        # Moving an admission out of the tail changes neither the original
+        # SQL fetch count nor its extra-row pagination sentinel.
+        lexical_fetched = unit_lexical_fetched if item_type == "unit" else len(fetched)
         may_have_more_selected = bool(
             selected_tier is not None
             and lexical_fetched == (

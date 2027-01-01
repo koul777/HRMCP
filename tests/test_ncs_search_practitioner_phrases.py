@@ -306,6 +306,35 @@ class PractitionerPhraseSearchTests(PhraseFixture):
         self.assertNotIn(INACTIVE, matches)
         self.assertNotIn(OTHER, matches)
 
+    def test_hint_promotion_from_lexical_tail_is_independent_of_page_size(self) -> None:
+        with self._open_db() as conn:
+            conn.executemany(
+                "INSERT INTO competency_units VALUES (?, '공고 등록', '', '4', 1)",
+                [(f"POST_{i:03}",) for i in range(75)],
+            )
+        promoted = "POST_074"
+        self.assertNotIn(promoted, [
+            row["id"] for row in server.search_ncs(QUERY, scope="unit", limit=50)["results"]
+        ])
+        self._load({promoted: HINTS, TARGET: HINTS})
+        full = server.search_ncs(QUERY, scope="unit", limit=100)
+        self.assertEqual(full["returned"], 78)
+        self.assertEqual(full["practitioner_phrases"]["added_candidates"], 2)
+        self.assertIn(promoted, [item["id"] for item in full["results"][:3]])
+        for size in (7, 50, 51, 76):
+            with self.subTest(page_size=size):
+                offset = 0
+                combined = []
+                while offset is not None:
+                    page = server.search_ncs(QUERY, scope="unit", limit=size, offset=offset)
+                    self.assertTrue(page["results"])
+                    self.assertEqual(page["practitioner_phrases"], full["practitioner_phrases"])
+                    combined.extend(page["results"])
+                    offset = page["next_offset"]
+                    self.assertLessEqual(len(combined), full["returned"])
+                self.assertEqual(combined, full["results"])
+                self.assertEqual(len({row["id"] for row in combined}), 78)
+
     def test_only_best_twenty_new_units_are_admitted(self) -> None:
         codes = [f"ADDED_{i:02}" for i in range(21)]
         with self._open_db() as conn:
