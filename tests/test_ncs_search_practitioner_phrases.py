@@ -221,6 +221,62 @@ class PractitionerPhraseSearchTests(PhraseFixture):
         self.assertEqual(full["returned"], 63)
         self.assertEqual(first["next_offset"], 3)
 
+    def test_compact_index_and_scan_agree_without_crossing_phrase_boundaries(self) -> None:
+        self._write({
+            "unit_code": TARGET, "phrases": [*HINTS, "물량 배정", "출고 처리", "ＡＢＣ·저장", "입고$설비"],
+        })
+        loader.load_phrases(self.db, self.source, compact=True)
+        with self._open_db() as conn:
+            def score(*terms):
+                return practitioner_phrases.score_phrases(
+                    conn, dict.fromkeys(terms, 1.0),
+                    classification_join=core.unit_classification_join(conn),
+                    scope_clause="", scope_params={},
+                    escape_like=core._escape_ncs_search_like,
+                    boundary_match=core._ncs_search_boundary_match_normalized,
+                )
+
+            terms = ("배정 출고", "물량 배정", "ＡＢＣ", "저장", "설비", "고 처")
+            expected = ["물량 배정", "ＡＢＣ", "저장", "설비"]
+            if conn.execute("SELECT 1 FROM pragma_module_list WHERE name='fts5'").fetchone():
+                self.assertIn("MATCH", practitioner_phrases.prefix_filter(conn, terms)[0])
+            indexed = score(*terms)
+            self.assertEqual(indexed[TARGET].terms, expected)
+            with patch.object(practitioner_phrases, "prefix_filter", return_value=("", {})):
+                self.assertEqual(indexed, score(*terms))
+            self.assertEqual(practitioner_phrases.prefix_filter(conn, ("물", "출고")), ("", {}))
+            self.assertEqual(score("물", "출고")[TARGET].terms, ["물", "출고"])
+        result = server.search_ncs(QUERY, scope="unit")
+        self.assertEqual(result["results"][0]["id"], TARGET)
+
+    def test_index_invalidation_and_rebuild_keep_new_hints_visible(self) -> None:
+        self._load({TARGET: ["작업 지시"]})
+        with self._open_db() as conn:
+            if not conn.execute("SELECT 1 FROM pragma_module_list WHERE name='fts5'").fetchone():
+                self.skipTest("SQLite without FTS5 uses the scan")
+            self.assertIn("MATCH", practitioner_phrases.prefix_filter(conn, ["신규"])[0])
+            conn.execute("UPDATE ncs_unit_search_phrases SET phrase_norm = '신규 면접'")
+            self.assertEqual(practitioner_phrases.prefix_filter(conn, ["신규"]), ("", {}))
+        self.assertIn(TARGET, [r["id"] for r in server.search_ncs(QUERY, scope="unit")["results"]])
+        self._load({EXAM: ["심사 준비"]})
+        with self._open_db() as conn:
+            self.assertIn("MATCH", practitioner_phrases.prefix_filter(conn, ["신규"])[0])
+            conn.execute("DELETE FROM ncs_unit_search_phrases WHERE unit_code = ?", (TARGET,))
+            self.assertEqual(practitioner_phrases.prefix_filter(conn, ["신규"]), ("", {}))
+        self.assertNotIn(TARGET, [r["id"] for r in server.search_ncs(QUERY, scope="unit")["results"]])
+
+    def test_old_phrase_table_without_stable_id_stays_searchable(self) -> None:
+        with self._open_db() as conn:
+            conn.execute(
+                "CREATE TABLE ncs_unit_search_phrases (unit_code TEXT, phrase TEXT, "
+                "phrase_norm TEXT, model TEXT, prompt_version TEXT, review_status TEXT, "
+                "generated_at TEXT, PRIMARY KEY (unit_code, phrase))"
+            )
+        self._load({TARGET: HINTS})
+        with self._open_db() as conn:
+            self.assertEqual(practitioner_phrases.prefix_filter(conn, ["신규"]), ("", {}))
+        self.assertEqual(server.search_ncs(QUERY, scope="unit")["results"][0]["id"], TARGET)
+
     def test_frequency_is_per_visible_unit_and_respects_hard_scope(self) -> None:
         codes = [f"EXTRA_{i:02}" for i in range(24)]
         with self._open_db() as conn:
@@ -332,6 +388,34 @@ class PractitionerPhraseLoaderTests(PhraseFixture):
             self.assertEqual([tuple(row) for row in rows], [(TARGET, "new"), (TARGET, "new")])
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM competency_units").fetchone()[0], 5)
             self.assertEqual(conn.execute("SELECT alias_text FROM ncs_query_aliases").fetchone()[0], "채용")
+
+    def test_compact_format_deduplicates_and_rejects_incremental_loads(self) -> None:
+        self._write({"unit_code": TARGET, "phrases": ["ＡＢＣ·검사", "abc 검사", "!!!", "수량 확인"]})
+        self.assertEqual(self._run_loader("--compact")["phrases_loaded"], 2)
+        with self.assertRaisesRegex(ValueError, "complete set"):
+            loader.load_phrases(self.db, self.source, compact=True)
+        with self.assertRaisesRegex(ValueError, "format mismatch"):
+            loader.load_phrases(self.db, self.source, replace=True)
+        with self._open_db() as conn:
+            row = conn.execute("SELECT * FROM ncs_unit_search_phrases").fetchone()
+            self.assertEqual(row["phrase_norm"], "abc 검사\n수량 확인")
+            self.assertEqual(row["review_status"], "auto_generated")
+        self._write({"unit_code": OTHER, "phrases": ["재고 조사"]})
+        self.assertEqual(self._run_loader("--compact", "--replace")["phrases_loaded"], 1)
+        with self._open_db() as conn:
+            self.assertEqual(conn.execute("SELECT unit_code FROM ncs_unit_search_phrases").fetchone()[0], OTHER)
+
+    def test_index_failure_rolls_back_table_and_previous_ready_state(self) -> None:
+        self._load({TARGET: ["변경 전"]})
+        self._write({"unit_code": OTHER, "phrases": ["변경 후"]})
+        with self._open_db() as conn:
+            before = practitioner_phrases.prefix_filter(conn, ["변경"])
+        with patch.object(loader, "_build_prefix_index", side_effect=sqlite3.OperationalError):
+            with self.assertRaises(sqlite3.OperationalError):
+                loader.load_phrases(self.db, self.source, replace=True)
+        with self._open_db() as conn:
+            self.assertEqual(conn.execute("SELECT phrase FROM ncs_unit_search_phrases").fetchone()[0], "변경 전")
+            self.assertEqual(practitioner_phrases.prefix_filter(conn, ["변경"]), before)
 
     def test_failed_first_load_leaves_no_table(self) -> None:
         self.source.write_text(

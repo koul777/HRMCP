@@ -9,9 +9,12 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import NamedTuple
 
 from .normalization import normalize_search_text
+from .prefix_index import prefix_fts_term
 
 
 TABLE = "ncs_unit_search_phrases"
+PREFIX_TABLE = "ncs_unit_phrase_prefix_fts_v1"
+INDEX_STATE = "ncs_unit_phrase_index_state_v1"
 PHRASE_WEIGHT = 1.0
 MAX_ADDED_CANDIDATES = 20
 # Discount only terms shared by more than this many distinct visible units.
@@ -30,6 +33,29 @@ def has_phrase_table(conn: sqlite3.Connection) -> bool:
         "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?",
         (TABLE,),
     ).fetchone() is not None
+
+
+def prefix_filter(conn: sqlite3.Connection, terms: Iterable[str]) -> tuple[str, dict[str, str]]:
+    """Use only a complete index. An unindexable OR term requires the full scan."""
+    keys = {prefix_fts_term(term) for term in terms}
+    if not keys or None in keys:
+        return "", {}
+    available = conn.execute(
+        "SELECT COUNT(*) FROM main.sqlite_master WHERE type='table' AND name IN (?, ?)",
+        (INDEX_STATE, PREFIX_TABLE),
+    ).fetchone()[0]
+    if available != 2 or not conn.execute(
+        f"SELECT 1 FROM main.{INDEX_STATE} WHERE ready = 1 "
+        "AND EXISTS (SELECT 1 FROM pragma_module_list WHERE name = 'fts5')"
+    ).fetchone():
+        return "", {}
+    # Tokens are hex-encoded by the same prefix helper used for KSA evidence.
+    # The final LIKE and boundary tests below still decide every actual hit.
+    return (
+        f"p.rowid IN (SELECT rowid FROM main.{PREFIX_TABLE} "
+        f"WHERE {PREFIX_TABLE} MATCH :phrase_prefix) AND ",
+        {"phrase_prefix": " OR ".join(sorted(keys))},
+    )
 
 
 def score_phrases(
@@ -60,6 +86,7 @@ def score_phrases(
     prefilter = " OR ".join(
         f"p.phrase_norm LIKE :{key} ESCAPE '\\'" for key in patterns
     )
+    indexed, index_params = prefix_filter(conn, terms)
     # Filter before counting or limiting so inactive and out-of-scope units
     # cannot consume admission slots or appear in the response statistics.
     rows = conn.execute(
@@ -68,9 +95,9 @@ def score_phrases(
         FROM main.{TABLE} p
         JOIN competency_units cu ON cu.unit_code = p.unit_code
         {classification_join}
-        WHERE ({prefilter}) AND {scope_clause or '1 = 1'}
+        WHERE {indexed}({prefilter}) AND {scope_clause or '1 = 1'}
         """,
-        {**scope_params, **patterns},
+        {**scope_params, **patterns, **index_params},
     )
     hits: dict[str, set[str]] = {}
     for code, text in rows:
