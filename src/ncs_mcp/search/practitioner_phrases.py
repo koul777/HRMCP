@@ -67,6 +67,7 @@ def score_phrases(
     scope_params: Mapping[str, str],
     escape_like: Callable[[str], str],
     boundary_match: Callable[[str, str], int],
+    visible_hint_count: int | None = None,
 ) -> dict[str, PhraseMatch]:
     """Count a term once per visible unit, retaining query order for display."""
     # The loader normalizes this field even on legacy databases. Use one
@@ -111,15 +112,17 @@ def score_phrases(
     common = {term: n for term, n in frequency.items() if n > FULL_WEIGHT_UNITS}
     weights = {term: PHRASE_WEIGHT * term_weights[term] for term in frequency}
     if common:
-        total = conn.execute(
-            f"""
-            SELECT COUNT(*) FROM competency_units cu
-            {classification_join}
-            WHERE ({scope_clause or '1 = 1'})
-              AND EXISTS (SELECT 1 FROM main.{TABLE} p WHERE p.unit_code = cu.unit_code)
-            """,
-            scope_params,
-        ).fetchone()[0]
+        total = None if scope_clause else visible_hint_count
+        if total is None:
+            total = conn.execute(
+                f"""
+                SELECT COUNT(*) FROM competency_units cu
+                {classification_join}
+                WHERE ({scope_clause or '1 = 1'})
+                  AND EXISTS (SELECT 1 FROM main.{TABLE} p WHERE p.unit_code = cu.unit_code)
+                """,
+                scope_params,
+            ).fetchone()[0]
         # At the threshold the multiplier is one. At corpus saturation a
         # term carries no information, but it remains in the matched terms.
         if total > FULL_WEIGHT_UNITS:

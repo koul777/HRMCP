@@ -52,3 +52,25 @@ def prefix_fts_document(*normalized_fields: str | None) -> str:
                         tokens.add("p" + text[index:index + width].encode("utf-8").hex())
             previous_word = _known_word_character(character)
     return " ".join(sorted(tokens))
+
+
+# Unit candidates have a stable code mapping, independently of source rowids.
+UNIT_PREFIX_FTS = "ncs_unit_prefix_fts_v1"
+UNIT_PREFIX_MAP = "ncs_unit_prefix_map_v1"
+UNIT_PREFIX_STATE = "ncs_unit_prefix_state_v1"
+
+
+def unit_prefix_state(conn: Any, storage: str | bool) -> tuple[bool, int | None]:
+    """Accept only a complete index for this projection and SQLite runtime."""
+    count = conn.execute(
+        "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name IN (?, ?, ?)",
+        (UNIT_PREFIX_FTS, UNIT_PREFIX_MAP, UNIT_PREFIX_STATE),
+    ).fetchone()[0]
+    if count != 3:
+        return False, None
+    row = conn.execute(
+        f"SELECT hint_count FROM main.{UNIT_PREFIX_STATE} WHERE storage = ? "
+        "AND EXISTS (SELECT 1 FROM pragma_module_list WHERE name = 'fts5')",
+        (storage or "legacy",),
+    ).fetchone()
+    return (True, row[0]) if row else (False, None)

@@ -24,6 +24,9 @@ from . import practitioner_phrases
 from .prefix_index import (
     PREFIX_FTS_REQUIRED_MANIFEST,
     PREFIX_FTS_TABLES,
+    UNIT_PREFIX_FTS,
+    UNIT_PREFIX_MAP,
+    unit_prefix_state,
     prefix_fts_term,
 )
 from .semantic_rescue import (
@@ -3287,6 +3290,12 @@ def _compact_fts_tiers(
     but other mandatory groups can. OR tiers require every alternative to be
     indexable. SQL identifiers are supplied only by the wrappers below.
     """
+    source = f"SELECT rowid FROM {index_table}"
+    if index_table == UNIT_PREFIX_FTS:
+        source = (
+            f"SELECT m.unit_code FROM {UNIT_PREFIX_FTS} "
+            f"JOIN {UNIT_PREFIX_MAP} m ON m.unit_id = {UNIT_PREFIX_FTS}.rowid"
+        )
     filtered = []
     for match_tier, where_clause, params, score_clause, meaningful_clause in tiers:
         bind_names = set(_KSA_FTS_BIND_PATTERN.findall(where_clause))
@@ -3322,12 +3331,30 @@ def _compact_fts_tiers(
             continue
         filtered.append((
             match_tier,
-            f"{identifier} IN (SELECT rowid FROM {index_table} "
+            f"{identifier} IN ({source} "
             f"WHERE {index_table} MATCH :{parameter}) AND (" + where_clause + ")",
             {**params, parameter: fts_match},
             score_clause, meaningful_clause,
         ))
     return filtered
+
+
+def _unit_prefix_tiers(
+    tiers: list[tuple[int, str, dict[str, Any], str, str]],
+    normalized: bool | str,
+) -> list[tuple[int, str, dict[str, Any], str, str]]:
+    def anchor(value: Any) -> str | None:
+        # Unit codes use the raw UDF even on normalized snapshots. An
+        # ambiguous first prefix or a split across two aliases is unsafe.
+        folded = _fold_legacy_search_text(value)
+        if " " in folded[:2] or (normalized and folded[:2] != str(value)[:2]):
+            return None
+        return prefix_fts_term(folded[:2])
+
+    return _compact_fts_tiers(
+        tiers, index_table=UNIT_PREFIX_FTS, identifier="cu.unit_code",
+        parameter="_unit_prefix_match", anchor_for=anchor,
+    )
 
 
 def _compact_ksa_search_fts_tiers(
@@ -3795,6 +3822,9 @@ def search_ncs(
                 normalized_classification_filter,
                 normalized=normalized_search,
             )
+            indexed_units, hint_count = unit_prefix_state(conn, normalized_search)
+            if indexed_units:
+                tiers = _unit_prefix_tiers(tiers, normalized_search)
             # Order-by comparisons use the same normalization on both storage
             # paths. The full DB keeps raw names such as "혼합현실(MR)기반 ...",
             # so comparing them with the normalized phrase missed exact names
@@ -3914,6 +3944,7 @@ def search_ncs(
                     scope_params=scope_params,
                     escape_like=_escape_ncs_search_like,
                     boundary_match=_ncs_search_boundary_match_normalized,
+                    visible_hint_count=hint_count,
                 )
                 extra_codes = practitioner_phrases.additional_unit_codes(
                     phrase_matches, (row["unit_code"] for row in rows),
