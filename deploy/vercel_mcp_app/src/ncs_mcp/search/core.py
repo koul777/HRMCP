@@ -352,10 +352,22 @@ _NCS_SEARCH_QUERY_INTENT_BLOCKERS = {
 }
 
 
+# The common catalog alphabet can be folded entirely by the regex engine.
+# Outside it retain the full Unicode-category rule, including symbols and
+# combining marks. An underscore is punctuation except in a whole unit code.
+_NCS_PLAIN_TEXT = re.compile(r"[A-Za-z0-9가-힣 ]+").fullmatch
+_NCS_COMMON_TEXT = re.compile(r"[\w\s.,:()/·-]+").fullmatch
+_NCS_COMMON_SEPARATORS = re.compile(r"[\s_.,:()/·-]+")
+
+
 def _normalize_ncs_search_text(value: Any) -> str:
     text = unicodedata.normalize("NFKC", str(value or "")).strip()
-    if re.fullmatch(r"[A-Za-z0-9]+_[A-Za-z0-9]+", text):
+    if _NCS_PLAIN_TEXT(text) and "  " not in text:
         return text
+    if "_" in text and re.fullmatch(r"[A-Za-z0-9]+_[A-Za-z0-9]+", text):
+        return text
+    if _NCS_COMMON_TEXT(text):
+        return _NCS_COMMON_SEPARATORS.sub(" ", text).strip()
     normalized = [
         " " if character.isspace() or unicodedata.category(character).startswith("P") else character
         for character in text

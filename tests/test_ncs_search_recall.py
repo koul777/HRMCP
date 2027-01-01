@@ -2149,6 +2149,27 @@ class NcsSearchRecallTests(unittest.TestCase):
                     self.assertEqual([row["id"] for row in page["results"]], expected[offset:offset + limit])
                     self.assertEqual(page["next_offset"], offset + limit if offset + limit < len(expected) else None)
 
+    def test_fast_catalog_normalization_preserves_general_unicode_rules(self) -> None:
+        import re
+        import unicodedata
+        from ncs_mcp.search import core as search_core
+
+        cases = [
+            None, "", "  ", "정확한 검색", "여러  공백", "ABC_23v4", "ＡＢＣ＿２３ｖ４",
+            "A_B_C", "A_B (설계)", "동작ᆞ조립", "조립ㆍ검사", "재료·교정(기본)/기호:작업",
+            "a\u0301, 7...9", "原料検査", "상하\n\t전후", "＄ ￦ 0.1%", "×÷≧⚙️", "CO₂ + μm",
+        ]
+        cases += [f"전{chr(code)}후" for code in range(256)]
+        for raw in cases:
+            text = unicodedata.normalize("NFKC", str(raw or "")).strip()
+            expected = text
+            if not re.fullmatch(r"[A-Za-z0-9]+_[A-Za-z0-9]+", text):
+                expected = " ".join("".join(
+                    " " if c.isspace() or unicodedata.category(c).startswith("P") else c
+                    for c in text
+                ).split())
+            self.assertEqual(search_core._normalize_ncs_search_text(raw), expected, repr(raw))
+
     def test_token_idf_weights_scan_the_corpus_once(self) -> None:
         from ncs_mcp.search import core as search_core
 

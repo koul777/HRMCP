@@ -103,7 +103,7 @@ def score_phrases(
     hits: dict[str, set[str]] = {}
     for code, text in rows:
         for normalized, term in terms.items():
-            if boundary_match(text, normalized):
+            if normalized in text and boundary_match(text, normalized):
                 hits.setdefault(code, set()).add(term)
 
     # Repetition within a unit never increases document frequency. Count
