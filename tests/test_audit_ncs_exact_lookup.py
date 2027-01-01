@@ -89,6 +89,24 @@ class ExactLookupAuditTests(unittest.TestCase):
         self.assertEqual(results[0]["error_code"], "route_context_required")
         self.assertEqual(audit.aggregate(results)["overall"]["hit_at_3"], 0)
 
+    def test_visibility_breakdown_keeps_duplicates_and_unfiltered_denominator(self):
+        cases = [
+            {"expected": ["hidden", "visible"], "rank": 1, "majors": ["01"],
+             "top": [{"id": "hidden"}, {"id": "visible"}]},
+            {"expected": ["archive"], "rank": None, "majors": ["02"], "top": []},
+            {"expected": ["public"], "rank": None, "majors": ["03"], "top": []},
+        ]
+        before = audit.aggregate(cases)
+        diag = audit.visibility_diagnostics(cases, {"visible", "public"})
+        self.assertEqual(diag["excluded_only_queries"], 1)
+        self.assertEqual(diag["returned_outside_visible_units"], 1)
+        self.assertEqual(diag["eligible_queries"]["cases"], 2)
+        self.assertEqual(diag["eligible_queries"]["hit_at_1"], 0.0)
+        self.assertEqual(diag["eligible_queries"]["hit_at_3"], 0.5)
+        self.assertEqual(diag["eligible_queries"]["mrr"], 0.25)
+        self.assertEqual(audit.aggregate(cases), before)
+        self.assertIsNone(audit.visibility_diagnostics(cases, set())["eligible_queries"]["hit_at_1"])
+
     def test_prompt_frames_preserve_all_expected_source_identifiers(self):
         cases = audit.build_cases([("A", "장비 진단", "01"), ("B", "장비 진단", "24")])
         wrapped = audit.with_prompt_templates(cases, ("prefix", "evidence"))

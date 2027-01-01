@@ -127,6 +127,24 @@ def aggregate(results):
     return {"overall": metrics(results), "by_major": {major: metrics(rows) for major, rows in sorted(by_major.items())}}
 
 
+def visibility_diagnostics(results, visible_codes):
+    """Separate excluded-only queries without changing the original all-source metric."""
+    eligible, hidden_returns = [], 0
+    for case in results:
+        expected = visible_codes.intersection(case["expected"])
+        returned = [str(row["id"]) for row in case["top"]]
+        hidden_returns += sum(code not in visible_codes for code in returned)
+        if expected:
+            rank = next((i for i, code in enumerate(returned, 1) if code in expected), None)
+            eligible.append({"rank": rank, "majors": case["majors"]})
+    return {
+        "visible_units": len(visible_codes),
+        "eligible_queries": aggregate(eligible)["overall"],
+        "excluded_only_queries": len(results) - len(eligible),
+        "returned_outside_visible_units": hidden_returns,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, required=True)
@@ -176,9 +194,18 @@ def main():
     os.environ["NCS_MCP_READ_ONLY"] = "1"
     os.environ["NCS_MCP_ENABLE_OPERATOR_TOOLS"] = "0"
     from ncs_mcp import server
+    from ncs_mcp.classification_identity import unit_classification_join
+    conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+    try:
+        visible_codes = {str(row[0]) for row in conn.execute(
+            "SELECT cu.unit_code FROM competency_units cu " + unit_classification_join(conn)
+        )}
+    finally:
+        conn.close()
     search = server.ncs_search if args.surface == "public" else server.search_ncs
     results = evaluate(cases, search, limit=args.limit)
     metrics = aggregate(results)
+    metrics["visibility"] = visibility_diagnostics(results, visible_codes)
     if templates:
         metrics["by_prompt_template"] = {
             template: aggregate([row for row in results if row["prompt_template"] == template])["overall"]
