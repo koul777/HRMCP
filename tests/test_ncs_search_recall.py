@@ -359,6 +359,23 @@ class NcsSearchRecallTests(unittest.TestCase):
                             conn.execute("ROLLBACK TO unicode_case")
                             conn.execute("RELEASE unicode_case")
 
+    def test_cached_raw_boundary_udf_matches_direct_comparisons(self) -> None:
+        pairs = [
+            ("ＡＢＣ 스트레스", "abc"), ("SENSOR_２０２０", "sensor_2020"),
+            ("부품·납기 조정", "납기"), ("검사결과", "결과"),
+            ("검사결과", "검사"), ("Straße", "STRASSE"),
+            ("운영 " * 300 + "부하", "부하"), (None, "품질"), ("", None),
+        ]
+        with self._open_db() as conn:
+            search_core._register_ncs_search_udfs(conn)
+            for field, token in pairs * 2:
+                with self.subTest(token=token):
+                    actual = conn.execute("SELECT ncs_search_match(?, ?)", (field, token)).fetchone()[0]
+                    self.assertEqual(actual, search_core._ncs_search_boundary_match(field, token))
+            with patch.object(search_core, "_cached_legacy_field", wraps=search_core._cached_legacy_field) as cache:
+                conn.execute("SELECT ncs_search_match('현장 점검', '현장')").fetchone()
+                self.assertEqual([call.args for call in cache.call_args_list], [("현장 점검",)])
+
     def test_task_evidence_is_folded_once_per_row_and_keeps_legacy_codes(self) -> None:
         raw_text = "Ｒｅｐｏｒｔ—Straße 대체자료"
         with self._open_db() as conn:

@@ -1205,9 +1205,24 @@ def _cached_ncs_search_normalize(value: Any) -> str:
     return normalize_search_text(value)
 
 
+@functools.lru_cache(maxsize=16384)
+def _cached_legacy_field(text: str) -> str:
+    """Reuse the same catalog fields across ranking tiers and repeated labels."""
+    return _fold_legacy_search_text(text)
+
+
 def _register_ncs_search_udfs(conn: Any) -> None:
     """Install search UDFs on a connection before executing tier SQL."""
-    conn.create_function("ncs_search_match", 2, _ncs_search_boundary_match)
+    # Keep query terms local to this connection. The shared cache holds
+    # only short source fields, never raw requests or complete responses.
+    fold_term = functools.lru_cache(maxsize=128)(_fold_legacy_search_text)
+
+    def match_raw(value: Any, needle: Any) -> int:
+        text = str(value or "")
+        folded = _cached_legacy_field(text) if len(text) <= 512 else _fold_legacy_search_text(text)
+        return _ncs_search_boundary_match_normalized(folded, fold_term(needle))
+
+    conn.create_function("ncs_search_match", 2, match_raw)
     conn.create_function(
         "ncs_search_match_normalized", 2, _ncs_search_boundary_match_normalized
     )
@@ -2632,7 +2647,7 @@ def _ncs_search_unit_task_ksa_scores(
         for token in tokens:
             needle = needles[token]
             if any(
-                _ncs_search_boundary_match_normalized(evidence, needle)
+                needle in evidence and _ncs_search_boundary_match_normalized(evidence, needle)
                 for evidence in evidence_rows
             ):
                 matched_token_count += 1
@@ -2678,6 +2693,10 @@ def _ncs_search_unit_fallback_score(
     )
     expansions = token_expansions or {}
     weights = token_weights or {}
+    fold = normalize_search_text if normalized else _fold_legacy_search_text
+    folded_fields = {
+        name: fold(fields.get(name)) for name, _ in weighted_fields
+    }
     score = 0.0
     for token in fallback_tokens:
         token_factor = weights.get(
@@ -2686,16 +2705,11 @@ def _ncs_search_unit_fallback_score(
             if token.casefold() in _NCS_SEARCH_GENERIC_TOKENS
             else 1.0,
         )
-        terms = [token, *expansions.get(token, [])]
+        terms = [fold(term) for term in (token, *expansions.get(token, []))]
         for field_name, field_weight in weighted_fields:
-            field_value = fields.get(field_name)
+            value = folded_fields[field_name]
             if any(
-                (
-                    _ncs_search_boundary_match_normalized(
-                        normalize_search_text(field_value), normalize_search_text(term)
-                    ) if normalized and field_name != "unit_code"
-                    else _ncs_search_boundary_match(field_value, term)
-                ) == 1
+                term in value and _ncs_search_boundary_match_normalized(value, term)
                 for term in terms
             ):
                 score += field_weight * token_factor
@@ -2710,15 +2724,9 @@ def _ncs_search_unit_fallback_score(
                 if term in seen_compound_terms:
                     continue
                 seen_compound_terms.add(term)
+                needle = fold(term)
                 if any(
-                    (
-                        _ncs_search_boundary_match_normalized(
-                            normalize_search_text(fields.get(field_name)),
-                            normalize_search_text(term),
-                        )
-                        if normalized
-                        else _ncs_search_boundary_match(fields.get(field_name), term)
-                    ) == 1
+                    _ncs_search_boundary_match_normalized(folded_fields[field_name], needle)
                     for field_name in ("unit_name", "alias")
                 ):
                     score += 2.0
