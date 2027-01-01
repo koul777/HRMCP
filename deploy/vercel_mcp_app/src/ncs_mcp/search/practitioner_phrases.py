@@ -50,7 +50,7 @@ def prefix_filter(conn: sqlite3.Connection, terms: Iterable[str]) -> tuple[str, 
     ).fetchone():
         return "", {}
     # Tokens are hex-encoded by the same prefix helper used for KSA evidence.
-    # The final LIKE and boundary tests below still decide every actual hit.
+    # The literal and boundary checks below still decide every actual hit.
     return (
         f"p.rowid IN (SELECT rowid FROM main.{PREFIX_TABLE} "
         f"WHERE {PREFIX_TABLE} MATCH :phrase_prefix) AND ",
@@ -88,6 +88,10 @@ def score_phrases(
         f"p.phrase_norm LIKE :{key} ESCAPE '\\'" for key in patterns
     )
     indexed, index_params = prefix_filter(conn, terms)
+    if indexed:
+        # FTS already restricts the scan. Repeating up to 18 LIKE filters
+        # here is redundant with the exact per-term checks below.
+        prefilter = "1 = 1"
     # Filter before counting or limiting so inactive and out-of-scope units
     # cannot consume admission slots or appear in the response statistics.
     rows = conn.execute(

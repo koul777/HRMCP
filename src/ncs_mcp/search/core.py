@@ -691,7 +691,7 @@ class _NcsUnitLexicon:
 
     __slots__ = (
         "total", "_name_words", "_name_counts", "_any_words",
-        "_any_counts", "typo_index", "name_variants",
+        "_any_counts", "typo_index", "name_variants", "literal_names", "_raw_names",
     )
 
     def __init__(self, rows: list[Any]) -> None:
@@ -700,9 +700,14 @@ class _NcsUnitLexicon:
         # Legacy LIKE checks raw text. Keep just the exceptional spellings
         # that are lost when a search subject is normalized before SQL.
         self.name_variants: dict[str, set[str]] = {}
+        self.literal_names: set[str] = set()
+        # Raw LIKE stops at the first NUL. NUL also separates documents,
+        # keeping a match inside one unit even when there are no spaces.
+        self._raw_names = "\0".join(str(r[0] or "").partition("\0")[0] for r in rows) + "\0"
         for name, definition in rows:
             raw = str(name or "")
             canonical = _fold_legacy_search_text(raw)
+            self.literal_names.add(normalize_search_text(raw) if "_" in canonical else canonical)
             if canonical and canonical != raw:
                 self.name_variants.setdefault(canonical, set()).add(raw)
             words = set(_NCS_SEARCH_LEXICON_WORD(_ncs_search_lexicon_text(name)))
@@ -727,6 +732,16 @@ class _NcsUnitLexicon:
             index += 1
         return total
 
+    def raw_name_frequency(self, token: str) -> int:
+        """Count each unit once, including internal substrings as in IDF LIKE."""
+        if not token or "\0" in token:
+            return 0
+        position = count = 0
+        while (hit := self._raw_names.find(token, position)) >= 0:
+            count += 1
+            position = self._raw_names.index("\0", hit) + 1
+        return count
+
     def counts(self, term: str) -> tuple[int, int]:
         key = _ncs_search_lexicon_text(term)
         if not key or not _NCS_SEARCH_LEXICON_WORD(key) == [key]:
@@ -738,7 +753,8 @@ class _NcsUnitLexicon:
 
 
 _NCS_SEARCH_LEXICON_WORD = re.compile(r"\w+").findall
-_NCS_UNIT_LEXICON_CACHE: dict[tuple[str, int, int, int], _NcsUnitLexicon] = {}
+_LexiconKey = tuple[str, int, int, int, int, tuple[int, int, int] | None]
+_NCS_UNIT_LEXICON_CACHE: dict[_LexiconKey, _NcsUnitLexicon] = {}
 _NCS_UNIT_LEXICON_LOCK = threading.Lock()
 
 
@@ -749,19 +765,23 @@ def _ncs_search_lexicon_text(value: Any) -> str:
 def _ncs_search_unit_lexicon(conn: Any) -> _NcsUnitLexicon:
     """Build once per database file state; in-memory databases always rebuild.
 
-    The key combines the file path, size, modification time, and the highest
-    unit rowid, so a snapshot replaced in place or a unit added between calls
-    (as tests do) cannot be answered from a stale lexicon.
+    Include the main file identity and its WAL, where committed edits may
+    live before a checkpoint. Never publish a transaction's private view.
     """
-    key: tuple[str, int, int, int] | None = None
+    key: _LexiconKey | None = None
     try:
         for row in conn.execute("PRAGMA database_list").fetchall():
-            if row[1] == "main" and row[2]:
+            if row[1] == "main" and row[2] and not conn.in_transaction:
                 stat = os.stat(row[2])
+                try:
+                    wal = os.stat(row[2] + "-wal")
+                    wal_state = (wal.st_ino, wal.st_size, wal.st_mtime_ns)
+                except FileNotFoundError:
+                    wal_state = None
                 max_rowid = conn.execute(
                     "SELECT MAX(rowid) FROM competency_units"
                 ).fetchone()[0]
-                key = (row[2], stat.st_size, stat.st_mtime_ns, int(max_rowid or 0))
+                key = (row[2], stat.st_ino, stat.st_size, stat.st_mtime_ns, int(max_rowid or 0), wal_state)
     except (OSError, IndexError, TypeError):
         key = None
     if key is not None:
@@ -2270,6 +2290,8 @@ def _ncs_search_has_exact_unit_name(
     normalized: bool | str = False,
 ) -> bool:
     """Keep a scoped official name ahead of practitioner-language rewrites."""
+    if not normalized and normalize_search_text(phrase) not in _ncs_search_unit_lexicon(conn).literal_names:
+        return False
     name_column = _ncs_search_column("cu.unit_name_raw", normalized)
     if not normalized:
         name_column = f"ncs_search_normalize({name_column})"
@@ -2278,8 +2300,7 @@ def _ncs_search_has_exact_unit_name(
     )
     params["literal_name"] = normalize_search_text(phrase)
     return conn.execute(
-        "SELECT 1 FROM competency_units cu JOIN classifications c "
-        "ON c.classification_id = cu.classification_id "
+        f"SELECT 1 FROM competency_units cu {unit_classification_join(conn)} "
         f"WHERE {name_column} = :literal_name"
         + (f" AND {clause}" if clause else "") + " LIMIT 1",
         params,
@@ -2439,18 +2460,22 @@ def _ncs_search_token_idf_weights(
     classification_filter: dict[str, str] | None = None,
     *,
     normalized: bool | str = False,
+    lexicon: _NcsUnitLexicon | None = None,
 ) -> dict[str, float]:
     """Weight tokens by document frequency in the active search corpus.
 
     When callers provide a classification filter, the IDF corpus must be the
-    same filtered unit set used by the search tiers.  Otherwise a token can be
-    common in unrelated NCS majors and be underweighted inside the requested
-    scope.  The no-filter path intentionally keeps the original whole-corpus
-    query shape and behavior.
+    same filtered unit set used by the search tiers. Use the raw catalog
+    only for unscoped, literal Hangul/digit tokens, where substring search
+    has the exact semantics of the escaped LIKE below. No queries are cached.
     """
     tokens = list(dict.fromkeys(fallback_tokens))
     if not tokens:
         return {}
+    if lexicon is not None and not normalized and not classification_filter and all(
+        re.fullmatch(r"[가-힣0-9]+", token) for token in tokens
+    ):
+        return _idf_weights(lexicon.total, {term: lexicon.raw_name_frequency(term) for term in tokens})
     # Count the corpus and every token in one pass.  The compact serving
     # profile drops the unit_name_raw index, so each LIKE reads the whole
     # table; a COUNT per token would re-scan it once per token.  Column
@@ -2483,13 +2508,16 @@ def _ncs_search_token_idf_weights(
     else:
         sql = f"SELECT COUNT(*), {frequency_terms} FROM competency_units"
     row = conn.execute(sql, params).fetchone()
-    total = int(row[0] or 0)
+    return _idf_weights(int(row[0] or 0), {term: int(row[i + 1] or 0) for i, term in enumerate(tokens)})
+
+
+def _idf_weights(total: int, frequencies: dict[str, int]) -> dict[str, float]:
     if total <= 1:
         return {}
     ceiling = math.log(total)
     weights: dict[str, float] = {}
-    for index, token in enumerate(tokens):
-        frequency = max(int(row[index + 1] or 0), 1)
+    for token, count in frequencies.items():
+        frequency = max(count, 1)
         weights[token] = max(
             _NCS_SEARCH_IDF_FLOOR,
             math.log(total / frequency) / ceiling,
@@ -3245,13 +3273,13 @@ def _ncs_search_tier_predicates(
 
 
 def _include_legacy_unit_names(
-    conn: Any,
+    lexicon: _NcsUnitLexicon,
     tiers: list[tuple[int, str, dict[str, Any], str, str]],
     phrase: str,
 ) -> list[tuple[int, str, dict[str, Any], str, str]]:
     """Restore exact unit names rejected by the raw LIKE prefilter."""
     canonical = _fold_legacy_search_text(phrase)
-    variants = _ncs_search_unit_lexicon(conn).name_variants.get(canonical)
+    variants = lexicon.name_variants.get(canonical)
     if not variants:
         return tiers
     # Recheck the spelling on the actual row. The active classification
@@ -3450,6 +3478,8 @@ def _unit_prefix_tiers(
         folded = _fold_legacy_search_text(value)
         if " " in folded[:2] or (normalized and folded[:2] != str(value)[:2]):
             return None
+        if " " not in folded[:3] and (not normalized or folded[:3] == str(value)[:3]):
+            return prefix_fts_term(folded[:3])
         return prefix_fts_term(folded[:2])
 
     return _compact_fts_tiers(
@@ -3873,12 +3903,15 @@ def search_ncs(
         )
         # Only unit ranking consumes these corpus frequencies. Leaf-only
         # searches use their own fixed weights and need no unit-table scan.
+        raw_lexicon = (
+            _ncs_search_unit_lexicon(conn) if "unit" in requested_types and not normalized_search else None
+        )
         token_weights = (
             _ncs_search_token_idf_weights(
                 conn,
                 unit_terms,
                 normalized_classification_filter,
-                normalized=normalized_search,
+                normalized=normalized_search, lexicon=raw_lexicon,
             ) if "unit" in requested_types else {}
         )
         if "unit" in requested_types:
@@ -3911,8 +3944,8 @@ def search_ncs(
                 token_weights=token_weights,
                 **tier_options,
             )
-            if not normalized_search:
-                tiers = _include_legacy_unit_names(conn, tiers, phrase)
+            if raw_lexicon is not None:
+                tiers = _include_legacy_unit_names(raw_lexicon, tiers, phrase)
             tiers = _prepend_ncs_search_intent_tier(
                 tiers,
                 columns=columns,
@@ -3928,6 +3961,15 @@ def search_ncs(
             )
             indexed_units, hint_count = unit_prefix_state(conn, normalized_search)
             if indexed_units:
+                # Newer maps store the resolved, active classification ID.
+                # A classification edit invalidates the map before another read.
+                if conn.execute(
+                    "SELECT 1 FROM pragma_table_info(?) WHERE name = 'classification_id'", (UNIT_PREFIX_MAP,),
+                ).fetchone():
+                    classification_join = (
+                        f"JOIN main.{UNIT_PREFIX_MAP} um ON um.unit_code = cu.unit_code "
+                        "JOIN classifications c ON c.classification_id = um.classification_id"
+                    )
                 tiers = _unit_prefix_tiers(tiers, normalized_search)
             # Order-by comparisons use the same normalization on both storage
             # paths. The full DB keeps raw names such as "혼합현실(MR)기반 ...",

@@ -17,7 +17,7 @@ for folder in (ROOT, ROOT / "src"):
 
 from ncs_mcp import server  # noqa: E402
 from ncs_mcp.search import core, unit_evidence  # noqa: E402
-from ncs_mcp.search.prefix_index import UNIT_PREFIX_FTS, unit_prefix_state  # noqa: E402
+from ncs_mcp.search.prefix_index import UNIT_PREFIX_FTS, UNIT_PREFIX_MAP, unit_prefix_state  # noqa: E402
 from scripts import build_ncs_unit_search_index as builder  # noqa: E402
 from tests import test_ncs_search_practitioner_phrases as fixtures  # noqa: E402
 
@@ -253,6 +253,79 @@ class UnitPrefixIndexTests(fixtures.PhraseFixture):
             self.assertGreater(score[fixtures.TARGET], 0)
             conn.execute(f"DROP TABLE {unit_evidence.EVIDENCE_WORDS}")
             self.assertIsNone(unit_evidence.indexed_words(conn, [fixtures.TARGET], ["alpha"], False))
+
+    def test_indexed_scope_uses_the_active_path_even_with_a_stale_foreign_key(self):
+        with self._open_db() as conn:
+            conn.execute("UPDATE competency_units SET classification_id = 1 WHERE unit_code = ?", (fixtures.OTHER,))
+            core._register_ncs_search_udfs(conn)
+            self.assertFalse(core._ncs_search_has_exact_unit_name(conn, "이전 단위", {}))
+            self.assertTrue(core._ncs_search_has_exact_unit_name(conn, "금속 절삭", {"major_code": "15"}))
+            self.assertFalse(core._ncs_search_has_exact_unit_name(conn, "금속 절삭", {"major_code": "02"}))
+            conn.execute(
+                f"CREATE TABLE {UNIT_PREFIX_MAP} (unit_id INTEGER PRIMARY KEY, unit_code TEXT UNIQUE)"
+            )
+        def lookup():
+            return [
+                server.search_ncs("금속 절삭", scope=scope, classification_filter={"major_code": major})
+                for scope in ("all", "unit") for major in ("02", "15")
+            ]
+
+        before = lookup()
+        self.assertEqual(before[-1]["results"][0]["id"], fixtures.OTHER)
+        builder.build_index(self.db)
+        self.assertEqual(lookup(), before)
+        with self._open_db() as conn:
+            self.assertEqual(conn.execute(
+                f"SELECT classification_id FROM {UNIT_PREFIX_MAP} WHERE unit_code = ?", (fixtures.OTHER,),
+            ).fetchone()[0], 2)
+            conn.execute(
+                f"UPDATE {UNIT_PREFIX_MAP} SET classification_id = 1 WHERE unit_code = ?", (fixtures.OTHER,),
+            )
+            self.assertEqual(unit_prefix_state(conn, False), (False, None))
+        self.assertEqual(lookup(), before)
+
+    def test_raw_catalog_idf_equals_sql_for_repeats_substrings_and_hard_filters(self):
+        with self._open_db() as conn:
+            conn.executemany("INSERT INTO competency_units VALUES (?, ?, '', '4', 1)", [
+                ("A", "재가공가공"), ("B", "가공 1580 검사"), ("C", "가공\0비가시"),
+                ("D", "가"), ("E", "공"), ("F", "ＡＢＣ"), ("G", "A_%B"),
+            ])
+            core._register_ncs_search_udfs(conn)
+            lexicon = core._ncs_search_unit_lexicon(conn)
+            self.assertEqual(lexicon.raw_name_frequency("가공"), 3)
+            self.assertEqual(lexicon.raw_name_frequency("비가시"), 0)
+            for tokens in (["가공", "재가", "158", "가공", "비가시"], ["가공", "abc", "_%", "ＡＢＣ"]):
+                for filters in ({}, {"major_code": "02"}, {"major_code": "15"}):
+                    with self.subTest(tokens=tokens, filters=filters):
+                        sql = core._ncs_search_token_idf_weights(conn, tokens, filters)
+                        self.assertEqual(sql, core._ncs_search_token_idf_weights(
+                            conn, tokens, filters, lexicon=lexicon,
+                        ))
+
+    def test_unit_lexicon_excludes_rolled_back_and_stale_wal_edits(self):
+        with self._open_db() as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            before = core._ncs_search_unit_lexicon(conn)
+            conn.execute("UPDATE competency_units SET unit_name_raw='미확정' WHERE unit_code = ?", (fixtures.POST,))
+            self.assertIn("미확정", core._ncs_search_unit_lexicon(conn).literal_names)
+            conn.rollback()
+            self.assertNotIn("미확정", core._ncs_search_unit_lexicon(conn).literal_names)
+            with self._open_db() as other:
+                other.execute("UPDATE competency_units SET unit_name_raw='검사·보정' WHERE unit_code = ?", (fixtures.POST,))
+            after = core._ncs_search_unit_lexicon(conn)
+            self.assertIsNot(before, after)
+            self.assertIn("검사 보정", after.literal_names)
+            self.assertEqual(after.raw_name_frequency("보정"), 1)
+
+    def test_three_character_prefix_never_joins_aliases_across_whitespace(self):
+        with self._open_db() as conn:
+            conn.execute("INSERT INTO ncs_query_aliases VALUES (?, '가나', '다라')", (fixtures.POST,))
+        samples = ["가나 다라", "금속 절삭", "공고 게시", "공고게시", "절삭", "금속절", fixtures.TARGET]
+        before = [server.search_ncs(q, scope="unit") for q in samples]
+        self.assertEqual(before[0]["results"][0]["id"], fixtures.POST)
+        builder.build_index(self.db)
+        self.assertEqual(before, [server.search_ncs(q, scope="unit") for q in samples])
 
     def test_index_refuses_canonical_copy_and_hardlinks(self):
         link = self.db.with_name("link.db")

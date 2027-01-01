@@ -48,16 +48,16 @@ def _unit_documents(conn: sqlite3.Connection, storage: str | bool):
             SELECT unit_code, GROUP_CONCAT({alias}, ' ') AS terms
             FROM ncs_query_aliases WHERE unit_code IS NOT NULL GROUP BY unit_code
         )
-        SELECT cu.unit_code, {columns}, aliases.terms FROM competency_units cu
+        SELECT cu.unit_code, c.classification_id, {columns}, aliases.terms FROM competency_units cu
         {unit_classification_join(conn)}
         LEFT JOIN aliases ON aliases.unit_code = cu.unit_code
         ORDER BY cu.unit_code
         """
     )
-    for code, *values in rows:
+    for code, classification_id, *values in rows:
         if not storage:
             values = [core._fold_legacy_search_text(value) for value in values]
-        yield code, prefix_fts_document(core._fold_legacy_search_text(code), *values)
+        yield code, classification_id, prefix_fts_document(core._fold_legacy_search_text(code), *values)
 
 
 def _unit_evidence_documents(conn: sqlite3.Connection, storage: bool | str):
@@ -132,17 +132,24 @@ def _build(conn: sqlite3.Connection, *, with_task_evidence: bool = False) -> dic
     # Unit codes are the identity. The source rowid need not survive VACUUM.
     conn.execute(
         f"CREATE TABLE IF NOT EXISTS {UNIT_PREFIX_MAP} "
-        "(unit_id INTEGER PRIMARY KEY, unit_code TEXT NOT NULL UNIQUE)"
+        "(unit_id INTEGER PRIMARY KEY, unit_code TEXT NOT NULL UNIQUE, classification_id INTEGER NOT NULL)"
     )
     conn.execute(f"DELETE FROM {UNIT_PREFIX_MAP}")
+    if not conn.execute(
+        "SELECT 1 FROM pragma_table_info(?) WHERE name = 'classification_id'", (UNIT_PREFIX_MAP,),
+    ).fetchone():
+        conn.execute(f"ALTER TABLE {UNIT_PREFIX_MAP} ADD COLUMN classification_id INTEGER")
     conn.execute(
         f"CREATE VIRTUAL TABLE IF NOT EXISTS {UNIT_PREFIX_FTS} USING fts5("
         "prefixes, content='', detail='none', columnsize=0, tokenize='ascii')"
     )
     conn.execute(f"INSERT INTO {UNIT_PREFIX_FTS}({UNIT_PREFIX_FTS}) VALUES ('delete-all')")
     count = 0
-    for count, (code, prefixes) in enumerate(_unit_documents(conn, storage), 1):
-        conn.execute(f"INSERT INTO {UNIT_PREFIX_MAP} VALUES (?, ?)", (count, code))
+    for count, (code, classification_id, prefixes) in enumerate(_unit_documents(conn, storage), 1):
+        conn.execute(
+            f"INSERT INTO {UNIT_PREFIX_MAP} (unit_id, unit_code, classification_id) VALUES (?, ?, ?)",
+            (count, code, classification_id),
+        )
         conn.execute(f"INSERT INTO {UNIT_PREFIX_FTS}(rowid, prefixes) VALUES (?, ?)", (count, prefixes))
     if not count:
         raise ValueError("No visible units. Index was not published.")
@@ -151,7 +158,7 @@ def _build(conn: sqlite3.Connection, *, with_task_evidence: bool = False) -> dic
 
     # Serving copies are normally immutable. Fall back immediately on edits;
     # changes in the optional hints only affect their frequency denominator.
-    sources = ["classifications", "competency_units", "ncs_query_aliases"]
+    sources = ["classifications", "competency_units", "ncs_query_aliases", UNIT_PREFIX_MAP]
     hint_count = None
     if practitioner_phrases.has_phrase_table(conn):
         sources.append(practitioner_phrases.TABLE)
