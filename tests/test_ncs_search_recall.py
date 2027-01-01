@@ -291,18 +291,15 @@ class NcsSearchRecallTests(unittest.TestCase):
                         self._add_normalized_columns(conn)
                         conn.commit()
                 with self.subTest(normalized=normalized):
-                    # Legacy boundary LIKE does not handle fullwidth storage;
-                    # verify the same Unicode-aware guard independently there.
                     with self._open_db() as conn:
                         search_core._register_ncs_search_udfs(conn)
                         self.assertTrue(search_core._ncs_search_has_exact_unit_name(
                             conn, "sensor diagnostics", {}, normalized=normalized))
-                    if normalized:
-                        for limit in (1, 3, 10):
-                            exact = server.search_ncs("sensor diagnostics", scope="unit", limit=limit)
-                            self.assertEqual(exact["results"][0]["id"], "LITERAL")
-                            self.assertEqual(exact["match_mode"], "phrase")
-                            self.assertEqual(exact["query_intent_expansions"], [])
+                    for limit in (1, 3, 10):
+                        exact = server.search_ncs("sensor diagnostics", scope="unit", limit=limit)
+                        self.assertEqual(exact["results"][0]["id"], "LITERAL")
+                        self.assertEqual(exact["match_mode"], "phrase")
+                        self.assertEqual(exact["query_intent_expansions"], [])
                     # An exact name in another major must not disable valid
                     # intent retrieval inside the explicit classification.
                     scoped = server.search_ncs("sensor diagnostics", scope="unit", limit=3,

@@ -677,12 +677,22 @@ class _NcsUnitLexicon:
     they rank specificity and never decide a match by themselves.
     """
 
-    __slots__ = ("total", "_name_words", "_name_counts", "_any_words", "_any_counts", "typo_index")
+    __slots__ = (
+        "total", "_name_words", "_name_counts", "_any_words",
+        "_any_counts", "typo_index", "name_variants",
+    )
 
     def __init__(self, rows: list[Any]) -> None:
         name_df: Counter[str] = Counter()
         any_df: Counter[str] = Counter()
+        # Legacy LIKE checks raw text. Keep just the exceptional spellings
+        # that are lost when a search subject is normalized before SQL.
+        self.name_variants: dict[str, set[str]] = {}
         for name, definition in rows:
+            raw = str(name or "")
+            canonical = _fold_legacy_search_text(raw)
+            if canonical and canonical != raw:
+                self.name_variants.setdefault(canonical, set()).add(raw)
             words = set(_NCS_SEARCH_LEXICON_WORD(_ncs_search_lexicon_text(name)))
             name_df.update(words)
             words.update(_NCS_SEARCH_LEXICON_WORD(_ncs_search_lexicon_text(definition)))
@@ -3208,6 +3218,32 @@ def _ncs_search_tier_predicates(
     return tiers
 
 
+def _include_legacy_unit_names(
+    conn: Any,
+    tiers: list[tuple[int, str, dict[str, Any], str, str]],
+    phrase: str,
+) -> list[tuple[int, str, dict[str, Any], str, str]]:
+    """Restore exact unit names rejected by the raw LIKE prefilter."""
+    canonical = _fold_legacy_search_text(phrase)
+    variants = _ncs_search_unit_lexicon(conn).name_variants.get(canonical)
+    if not variants:
+        return tiers
+    # Recheck the spelling on the actual row. The active classification
+    # join, hard filters and existing rank order apply to the full predicate.
+    if len(variants) == 1:
+        exact = "cu.unit_name_raw = :unit_literal"
+        extra = {"unit_literal": next(iter(variants))}
+    else:
+        # Keep a single bound value even if many spellings fold together.
+        exact = "ncs_search_normalize(cu.unit_name_raw) = :unit_literal"
+        extra = {"unit_literal": normalize_search_text(phrase)}
+    return [
+        (level, f"({where} OR {exact})", {**params, **extra}, score, meaningful)
+        if level == 0 else (level, where, params, score, meaningful)
+        for level, where, params, score, meaningful in tiers
+    ]
+
+
 def _prepend_ncs_search_intent_tier(
     tiers: list[tuple[int, str, dict[str, Any], str, str]],
     *,
@@ -3849,6 +3885,8 @@ def search_ncs(
                 token_weights=token_weights,
                 **tier_options,
             )
+            if not normalized_search:
+                tiers = _include_legacy_unit_names(conn, tiers, phrase)
             tiers = _prepend_ncs_search_intent_tier(
                 tiers,
                 columns=columns,
@@ -3915,7 +3953,8 @@ def search_ncs(
                 ORDER BY match_tier,
                     {{fallback_order_clause}}
                     CASE
-                        WHEN cu.unit_code = :exact_code THEN 0
+                        WHEN cu.unit_code = :exact_code THEN -2
+                        WHEN cu.unit_name_raw = :literal_query THEN -1
                         WHEN TRIM({unit_order_name}) = TRIM(:order_exact) COLLATE NOCASE THEN 0
                         WHEN {unit_order_name} LIKE :order_prefix_pattern ESCAPE '\\' THEN 1
                         WHEN :order_joined_exact != ''
@@ -3946,6 +3985,7 @@ def search_ncs(
                 tiers,
                 {
                     "exact_code": phrase,
+                    "literal_query": unicodedata.normalize("NFC", str(query).strip()),
                     "order_exact": order_phrase,
                     "order_prefix_pattern": f"{_escape_ncs_search_like(order_phrase)}%",
                     "order_joined_exact": order_joined_compound,

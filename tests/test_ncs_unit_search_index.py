@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 import unittest
+import unicodedata
 from pathlib import Path
 from unittest.mock import patch
 
@@ -60,6 +61,36 @@ class UnitPrefixIndexTests(fixtures.PhraseFixture):
                     self.assertEqual(unit_prefix_state(conn, mode), (True, 1))
                     self.assertEqual(unit_prefix_state(conn, "other"), (False, None))
                 self.assertEqual(responses(), before)
+
+    def test_exact_official_spellings_survive_raw_prefilter_and_scope(self):
+        rows = [
+            ("ALPHA", "고압ㆍ가스검사"), ("BETA", "CO₂ 측정"), ("GAMMA", "계측·교정"),
+            ("DELTA", "계측/교정"), ("EPSILON", "조립(후공정) 준비"),
+        ]
+        with self._open_db() as conn:
+            conn.executemany("INSERT INTO competency_units VALUES (?, ?, '', '4', 1)", rows)
+            conn.execute(
+                "UPDATE competency_units SET unit_name_raw = '사용ㆍ종료' WHERE unit_code = ?",
+                (fixtures.INACTIVE,),
+            )
+        for indexed in (False, True):
+            if indexed:
+                builder.build_index(self.db)
+            for code, name in rows:
+                queries = [name, unicodedata.normalize("NFD", name)]
+                if code not in {"GAMMA", "DELTA"}:
+                    queries.extend([core.normalize_search_text(name), f"다음 업무를 찾아줘: {name}"])
+                for query in queries:
+                    with self.subTest(indexed=indexed, query=query):
+                        result = server.search_ncs(query, scope="unit", limit=1)
+                        self.assertEqual(result["results"][0]["id"], code)
+                        self.assertEqual(result["match_mode"], "phrase")
+                        scoped = server.search_ncs(
+                            query, scope="unit", classification_filter={"major_code": "15"},
+                        )
+                        self.assertNotIn(code, [r["id"] for r in scoped["results"]])
+            hidden = server.search_ncs("사용ㆍ종료", scope="unit")
+            self.assertNotIn(fixtures.INACTIVE, [r["id"] for r in hidden["results"]])
 
     def test_unindexed_or_term_and_optional_expansion_do_not_drop_rows(self):
         with self._open_db() as conn:
