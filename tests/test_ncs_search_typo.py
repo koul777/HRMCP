@@ -13,6 +13,15 @@ from ncs_mcp.search.typo import UnitNameTypoIndex  # noqa: E402
 
 
 class UnitNameTypoIndexTests(unittest.TestCase):
+    def test_edits_at_either_end_and_ambiguity_between_buckets(self) -> None:
+        index = UnitNameTypoIndex(["인력채용"])
+        for query in ("신력채용", "인력채옹", "력인채용", "신인력채용", "인력채용글"):
+            with self.subTest(query=query):
+                self.assertEqual(index.suggest(query), ["인력채용"])
+        self.assertEqual(index.suggest("력채용"), [])
+        ambiguous = UnitNameTypoIndex(["인력채용", "신력채옹"])
+        self.assertEqual(ambiguous.suggest("신력채용"), [])
+
     def test_recovers_a_misspelled_official_compound(self) -> None:
         index = UnitNameTypoIndex(["인력채용", "자금관리", "자료분석"])
         self.assertEqual(index.suggest("인력채옹"), ["인력채용"])

@@ -10,6 +10,7 @@ import re
 import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable
+from itertools import chain
 
 
 _WORD = re.compile(r"[a-z가-힣]+")
@@ -66,9 +67,25 @@ class UnitNameTypoIndex:
             if _MIN_LENGTH <= len(word) <= _MAX_LENGTH
         }
         self._prefixes: dict[int, set[str]] = defaultdict(set)
+        self._edges: dict[int, tuple[dict[str, list[str]], dict[str, list[str]]]] = {}
         for word in self._words:
             for length in range(_MIN_LENGTH, len(word) + 1):
                 self._prefixes[length].add(word[:length])
+
+    def _matching_edges(self, size: int, query: str) -> Iterable[str]:
+        # Only build buckets for lengths actually requested by a misspelling.
+        # Publish the pair together so concurrent readers never see half an index.
+        if size not in self._edges:
+            first: dict[str, list[str]] = defaultdict(list)
+            last: dict[str, list[str]] = defaultdict(list)
+            for word in self._prefixes.get(size, ()):
+                first[word[0]].append(word)
+                last[word[-1]].append(word)
+            self._edges[size] = first, last
+        first, last = self._edges[size]
+        return chain(first.get(query[0], ()), (
+            word for word in last.get(query[-1], ()) if word[0] != query[0]
+        ))
 
     def suggest(self, token: str) -> list[str]:
         query = _fold(token)
@@ -81,7 +98,9 @@ class UnitNameTypoIndex:
             return []
         candidates: set[str] = set()
         for size in (length - 1, length, length + 1):
-            for candidate in self._prefixes.get(size, ()):
+            # With at least three characters, a single edit (including an
+            # adjacent swap) leaves the first or last character unchanged.
+            for candidate in self._matching_edges(size, query):
                 if len(candidate) < 4 and candidate not in self._words:
                     continue
                 if size < length and candidate not in self._words:
